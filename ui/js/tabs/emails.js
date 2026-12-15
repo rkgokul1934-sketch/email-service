@@ -11,6 +11,38 @@ export async function renderEmails(container) {
 
     <div class="card">
       <div class="card-header">
+        <h3 class="card-title">Compose Manual Draft (Standalone Full Queue Send)</h3>
+        <span class="badge badge-blue">POST /api/emails/manual-draft</span>
+      </div>
+      <form id="em-man-form" class="form-grid">
+        <div class="form-group"><label>Recipient Email*</label><input id="em-man-email" type="email" required placeholder="lead@company.com" /></div>
+        <div class="form-group"><label>Recipient Name</label><input id="em-man-name" type="text" placeholder="Sukumar" /></div>
+        <div class="form-group"><label>Company</label><input id="em-man-company" type="text" placeholder="Acme Corp" /></div>
+        <div class="form-group"><label>Country (Timezone)</label><input id="em-man-country" type="text" placeholder="IN or USA or UK" /></div>
+        <div class="form-group">
+          <label>Email Type</label>
+          <select id="em-man-type">
+            <option value="cold_outreach">cold_outreach</option>
+            <option value="follow_up">follow_up</option>
+            <option value="re_engagement">re_engagement</option>
+            <option value="intro">intro</option>
+          </select>
+        </div>
+        <div class="form-group"><label>Subject*</label><input id="em-man-subj" type="text" required placeholder="Quick thought on your Q2 outreach" /></div>
+        <div class="form-group" style="grid-column: 1 / -1">
+          <label>Body* (must include greeting e.g. Hi Name, and closing e.g. Best, Name)</label>
+          <textarea id="em-man-body" rows="5" required placeholder="Hi Sukumar,&#10;&#10;Wanted to share a quick idea for your team.&#10;&#10;Best,&#10;Gokul"></textarea>
+        </div>
+        <div class="actions-row" style="grid-column: 1 / -1">
+          <label class="checkbox-row"><input id="em-man-approve" type="checkbox" checked /> Auto-Approve &amp; Queue Send (runs Policies, Spam Linter, Unsubscribe &amp; Tracking)</label>
+          <button type="submit" class="btn btn-primary btn-sm">✉️ Create &amp; Queue Draft</button>
+        </div>
+      </form>
+      <div id="em-man-out" style="margin-top:10px"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
         <h3 class="card-title">Generate AI Outreach Email</h3>
         <span class="badge badge-blue">POST /api/emails/projects/{project_id}/records/{record_id}/emails</span>
       </div>
@@ -330,6 +362,34 @@ export async function renderEmails(container) {
       toast(err.message, "error");
     }
   }
+
+  document.getElementById("em-man-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const out = document.getElementById("em-man-out");
+    out.innerHTML = `<div class="empty-state">Saving draft &amp; checking spam guardrails…</div>`;
+    try {
+      const res = await apiFetch("/api/emails/manual-draft", {
+        method: "POST",
+        body: {
+          recipient_email: document.getElementById("em-man-email").value.trim(),
+          recipient_name: document.getElementById("em-man-name").value.trim(),
+          company_name: document.getElementById("em-man-company").value.trim(),
+          country: document.getElementById("em-man-country").value.trim(),
+          email_type: document.getElementById("em-man-type").value,
+          subject: document.getElementById("em-man-subj").value,
+          body: document.getElementById("em-man-body").value,
+          project_id: state.projectId || null,
+          auto_approve: document.getElementById("em-man-approve").checked,
+        },
+      });
+      toast(`Draft created (${res.email?.status || "draft"}) — Spam score ${res.spam_check?.spam_score ?? 0}`, "success");
+      out.innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      loadEmails();
+    } catch (err) {
+      out.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
+      toast(err.message, "error");
+    }
+  };
 
   document.getElementById("em-gen-form").onsubmit = async (ev) => {
     ev.preventDefault();

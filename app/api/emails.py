@@ -54,6 +54,21 @@ class VerifyRecipientRequest(BaseModel):
     email: str
     project_id: Optional[str] = None
 
+class ManualDraftCreateRequest(BaseModel):
+    recipient_email: str = Field(..., min_length=3, max_length=255)
+    recipient_name: str = Field(default="", max_length=255)
+    company_name: str = Field(default="", max_length=255)
+    country: str = Field(default="", max_length=100)
+    timezone: str = Field(default="", max_length=100)
+    project_id: Optional[UUID] = None
+    record_id: Optional[UUID] = None
+    sender_id: Optional[UUID] = None
+    email_type: str = Field(default="cold_outreach")
+    subject: str = Field(..., min_length=1, max_length=500)
+    body: str = Field(..., min_length=1)
+    tone: str = Field(default="professional")
+    auto_approve: bool = Field(default=False)
+
 class EmailDraftResponse(BaseModel):
     id: UUID
     project_id: UUID
@@ -399,6 +414,96 @@ async def verify_recipient_email(
     return await EmailVerificationService.verify_email(
         req.email, policy=policy, redis_client=r
     )
+
+
+@router.post("/manual-draft", summary="Create a manual email draft for standalone queue delivery")
+async def create_manual_draft(
+    req: ManualDraftCreateRequest,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    import uuid as _uuid
+    from app.api.leads import DEFAULT_STANDALONE_PROJECT_ID, upsert_local_lead, _lead_to_dict
+    from app.api.policy import get_effective_policy
+    from app.models.email_draft import EmailDraft
+    from app.services.email_sender_service import EmailSenderService
+    from app.services.spam_checker_service import SpamCheckerService
+
+    eff_project = req.project_id or DEFAULT_STANDALONE_PROJECT_ID
+    try:
+        lead = await upsert_local_lead(
+            db=db,
+            client_id=user.client_id,
+            project_id=eff_project,
+            email=req.recipient_email,
+            name=req.recipient_name,
+            company_name=req.company_name,
+            country=req.country,
+            timezone_str=req.timezone,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    policy = await get_effective_policy(str(user.client_id), str(eff_project))
+    html_preview = EmailSenderService._wrap_in_html(req.body)
+    spam_res = SpamCheckerService.analyze_email(
+        subject=req.subject,
+        body=req.body,
+        html_body=html_preview,
+        policy=policy,
+        email_type=req.email_type,
+    )
+
+    next_version = await EmailService._get_next_version(db, lead.id)
+    tracking_id = _uuid.uuid4()
+
+    status_val = "draft"
+    if req.auto_approve:
+        is_valid, err_reason = EmailService.validate_email_content(req.subject, req.body)
+        if not is_valid:
+            raise HTTPException(400, f"Draft validation failed: {err_reason}")
+        if not spam_res["passed"]:
+            raise HTTPException(400, f"Spam guardrail blocked approval: {'; '.join(spam_res['blocking_reasons'])}")
+        status_val = "approved"
+
+    draft = EmailDraft(
+        project_id=eff_project,
+        record_id=lead.id,
+        client_id=user.client_id,
+        version=next_version,
+        email_type=req.email_type,
+        subject=req.subject.strip(),
+        body=req.body.strip(),
+        tone=req.tone,
+        context_snapshot={
+            "standalone": True,
+            "recipient_email": lead.email,
+            "recipient_name": lead.name,
+            "company_name": lead.company_name,
+            "country": lead.country,
+            "timezone": lead.timezone,
+            "tracking_id": str(tracking_id),
+        },
+        ai_metadata={
+            "source": "manual",
+            "tracking_id": str(tracking_id),
+            "spam_score": spam_res["spam_score"],
+            "spam_risk_level": spam_res["risk_level"],
+            "spam_passed": spam_res["passed"],
+            "spam_warnings": spam_res["warnings"],
+        },
+        status=status_val,
+        created_by=user.id,
+        sender_id=req.sender_id,
+    )
+    db.add(draft)
+    await db.flush()
+
+    return {
+        "email": EmailDraftResponse.model_validate(draft),
+        "lead": _lead_to_dict(lead),
+        "spam_check": spam_res,
+    }
 
 
 @router.post("/{email_id}/spam-check", summary="Run pre-send spam check on an existing email draft")

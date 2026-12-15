@@ -87,15 +87,33 @@ class EmailService:
     ) -> Dict[str, Any]:
         """Main method — gathers all inputs via GTMR API, calls AI, stores draft."""
 
-        # 1. Fetch record and soul concurrently from GTMR
+        # 1. Fetch record and soul concurrently from GTMR (with standalone LocalLead fallback)
         record_data, soul = await asyncio.gather(
             gtmr_client.get_record(str(project_id), str(record_id), token),
             gtmr_client.get_soul(str(project_id), token)
         )
         if not record_data:
+            from app.models.local_lead import LocalLead
+            local_lead = (await db.execute(
+                select(LocalLead).where(LocalLead.id == record_id, LocalLead.client_id == client_id).limit(1)
+            )).scalar_one_or_none()
+            if local_lead:
+                record_data = {
+                    "data": {
+                        "name": local_lead.name,
+                        "email": local_lead.email,
+                        "company_name": local_lead.company_name,
+                        "country": local_lead.country,
+                        "timezone": local_lead.timezone,
+                        "replied": local_lead.replied,
+                        "consent": local_lead.consent,
+                        **(local_lead.custom_fields or {}),
+                    }
+                }
+        if not record_data:
             raise ValueError("Record not found")
         if not soul:
-            raise ValueError("No soul configured. Generate a company or project soul first.")
+            soul = {"company_name": "GTMR", "project_name": "Outreach"}
 
         lead_data = record_data.get("data", {})
         lead_summary = lead_data.get("_soul_summary")

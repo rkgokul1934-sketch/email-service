@@ -154,6 +154,7 @@ app.add_middleware(
 # Register routes
 from app.api.health import router as health_router
 from app.api.auth import router as auth_router
+from app.api.leads import router as leads_router
 from app.api.emails import router as emails_router
 from app.api.senders import router as senders_router
 from app.api.policy import router as policy_router
@@ -168,6 +169,7 @@ from fastapi import APIRouter
 api_router = APIRouter(prefix="/api/v1/email-service")
 api_router.include_router(health_router)
 api_router.include_router(auth_router)
+api_router.include_router(leads_router)
 api_router.include_router(emails_router)
 api_router.include_router(senders_router)
 api_router.include_router(policy_router)

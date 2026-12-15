@@ -981,6 +981,16 @@ class EmailSenderService:
                 or lead_data.get("reply_received")
                 or str(lead_data.get("status") or "").lower() == "replied"
             )
+            if not replied:
+                from app.models.local_lead import LocalLead
+                replied_lead = (await db.execute(
+                    select(LocalLead.id).where(
+                        LocalLead.client_id == client_id,
+                        LocalLead.email == clean_email,
+                        LocalLead.replied == True,
+                    ).limit(1)
+                )).scalar_one_or_none()
+                replied = replied_lead is not None
             if replied:
                 return "Recipient already replied — stopping follow-ups"
 
@@ -1070,6 +1080,7 @@ class EmailSenderService:
                         "sender_id": getattr(d, "sender_id", None),
                         "email_type": getattr(d, "email_type", "cold_outreach"),
                         "tracking_id": dtid,
+                        "context_snapshot": d.context_snapshot if isinstance(d.context_snapshot, dict) else {},
                     })
 
             logger.info(f"📊 Scanner: found {len(drafts_to_process)} approved draft(s) to evaluate")
@@ -1128,16 +1139,53 @@ class EmailSenderService:
                         await db.commit()  # Commit auto-resume changes if any
                         sender_id = sender.id
 
-                    # Perform External HTTP Calls outside any DB block
-                    token = await gtmr_client.get_service_token(str(draft_info["client_id"]))
-                    if not token:
-                        continue
-
-                    record = await gtmr_client.get_record(
-                        str(draft_info["project_id"]), str(draft_info["record_id"]), token
-                    )
+                    # Resolve lead record: local DB / standalone draft snapshot first, else GTMR Core API
+                    record = None
+                    snap = draft_info.get("context_snapshot") or {}
+                    async with AsyncSessionFactory() as lead_db:
+                        from app.models.local_lead import LocalLead
+                        local_lead = (await lead_db.execute(
+                            select(LocalLead).where(
+                                LocalLead.id == draft_info["record_id"],
+                                LocalLead.client_id == draft_info["client_id"],
+                            ).limit(1)
+                        )).scalar_one_or_none()
+                        if local_lead:
+                            record = {
+                                "recipient_name": local_lead.name,
+                                "replied": local_lead.replied,
+                                "data": {
+                                    "email": local_lead.email,
+                                    "name": local_lead.name,
+                                    "company_name": local_lead.company_name,
+                                    "country": local_lead.country,
+                                    "timezone": local_lead.timezone,
+                                    "replied": local_lead.replied,
+                                    "consent": local_lead.consent,
+                                    **(local_lead.custom_fields or {}),
+                                },
+                            }
+                    if not record and snap.get("recipient_email"):
+                        record = {
+                            "recipient_name": snap.get("recipient_name", ""),
+                            "data": {
+                                "email": snap.get("recipient_email"),
+                                "name": snap.get("recipient_name", ""),
+                                "company_name": snap.get("company_name", ""),
+                                "country": snap.get("country", ""),
+                                "timezone": snap.get("timezone", ""),
+                            },
+                        }
                     if not record:
-                        continue
+                        token = await gtmr_client.get_service_token(str(draft_info["client_id"]))
+                        if not token:
+                            continue
+
+                        record = await gtmr_client.get_record(
+                            str(draft_info["project_id"]), str(draft_info["record_id"]), token
+                        )
+                        if not record:
+                            continue
 
                     lead_data = record.get("data", {})
                     if isinstance(lead_data, str):
@@ -1324,8 +1372,11 @@ class EmailSenderService:
 
                 for job, draft in rows:
                     draft_key = str(draft.id)
-                    # Skip if already synced
+                    # Skip standalone drafts or already synced drafts
                     if await r.sismember(SYNCED_KEY, draft_key):
+                        continue
+                    if isinstance(draft.context_snapshot, dict) and draft.context_snapshot.get("standalone"):
+                        await r.sadd(SYNCED_KEY, draft_key)
                         continue
 
                     # Exponential backoff check
@@ -1877,25 +1928,26 @@ class EmailSenderService:
                     await cls._log(record_id_short, True, f"Sent to {job.recipient_email}", client_id=str(job.client_id), project_id=str(draft.project_id))
                     logger.info(f"✅ Email sent: {str(job.id)[:8]} → {job.recipient_email}")
 
-                    # Sync status back to main API (gtmr_db)
-                    try:
-                        token = await gtmr_client.get_service_token(str(job.client_id))
-                        if token:
-                            async with httpx.AsyncClient(timeout=10.0) as http:
-                                cb_resp = await http.patch(
-                                    f"{settings.GTMR_API_URL}/projects/{draft.project_id}"
-                                    f"/records/{job.record_id}"
-                                    f"/emails/{draft.id}/status",
-                                    json={"status": "sent", "tracking_pixel_id": tracking_pixel_id, "tracking_pixel_base_url": tracking_pixel_base_url},
-                                    headers={"Authorization": f"Bearer {token}",
-                                             "Content-Type": "application/json"},
-                                )
-                                if cb_resp.status_code == 200:
-                                    logger.info(f"✅ Status synced to main API: draft {str(draft.id)[:8]} → sent")
-                                else:
-                                    logger.warning(f"Status sync returned {cb_resp.status_code}: {cb_resp.text[:200]}")
-                    except Exception as cb_err:
-                        logger.warning(f"Status callback failed (non-fatal): {cb_err}")
+                    # Sync status back to main API (gtmr_db) unless standalone draft
+                    if not (isinstance(draft.context_snapshot, dict) and draft.context_snapshot.get("standalone")):
+                        try:
+                            token = await gtmr_client.get_service_token(str(job.client_id))
+                            if token:
+                                async with httpx.AsyncClient(timeout=10.0) as http:
+                                    cb_resp = await http.patch(
+                                        f"{settings.GTMR_API_URL}/projects/{draft.project_id}"
+                                        f"/records/{job.record_id}"
+                                        f"/emails/{draft.id}/status",
+                                        json={"status": "sent", "tracking_pixel_id": tracking_pixel_id, "tracking_pixel_base_url": tracking_pixel_base_url},
+                                        headers={"Authorization": f"Bearer {token}",
+                                                 "Content-Type": "application/json"},
+                                    )
+                                    if cb_resp.status_code == 200:
+                                        logger.info(f"✅ Status synced to main API: draft {str(draft.id)[:8]} → sent")
+                                    else:
+                                        logger.warning(f"Status sync returned {cb_resp.status_code}: {cb_resp.text[:200]}")
+                        except Exception as cb_err:
+                            logger.warning(f"Status callback failed (non-fatal): {cb_err}")
 
                 else:
                     # Handle failure

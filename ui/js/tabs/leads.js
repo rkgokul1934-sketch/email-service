@@ -1,0 +1,182 @@
+import { apiFetch, state, qs, toast, esc, statusBadge, fmtDate } from "../api.js";
+
+export async function renderLeads(container) {
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1>Leads &amp; Contacts (Standalone)</h1>
+        <p>Manage recipient contacts locally without an external CRM. Supports country/timezone windows, consent, and reply status.</p>
+      </div>
+      <div class="actions-row">
+        <button id="ld-reload-btn" class="btn btn-primary btn-sm">↻ Reload Leads</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Add / Update Lead</h3>
+          <span class="badge badge-blue">POST /api/leads/</span>
+        </div>
+        <form id="ld-create-form" class="form-grid">
+          <div class="form-group"><label>Email*</label><input id="ld-email" type="email" required placeholder="lead@company.com" /></div>
+          <div class="form-group"><label>Name</label><input id="ld-name" type="text" placeholder="Sarah Chen" /></div>
+          <div class="form-group"><label>Company</label><input id="ld-company" type="text" placeholder="Acme Corp" /></div>
+          <div class="form-group"><label>Country (e.g. USA, UK, IN)</label><input id="ld-country" type="text" placeholder="USA" /></div>
+          <div class="form-group"><label>Timezone (Optional)</label><input id="ld-tz" type="text" placeholder="America/New_York" /></div>
+          <div class="actions-row" style="align-self:end">
+            <label class="checkbox-row"><input id="ld-consent" type="checkbox" checked /> Opt-in Consent</label>
+            <button type="submit" class="btn btn-primary btn-sm">+ Save Lead</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Bulk Import Leads (CSV Lines)</h3>
+          <span class="badge badge-blue">POST /api/leads/import</span>
+        </div>
+        <div class="form-group" style="margin-bottom:10px">
+          <label>Format per line: email, name, company, country</label>
+          <textarea id="ld-bulk-txt" rows="4" placeholder="john@acme.com, John Doe, Acme, USA&#10;anna@ukcorp.co.uk, Anna Smith, UKCorp, UK"></textarea>
+        </div>
+        <button id="ld-bulk-btn" class="btn btn-sm">Import &amp; Deduplicate</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">Saved Leads</h3>
+      </div>
+      <div id="ld-list" class="empty-state">Loading leads…</div>
+    </div>
+  `;
+
+  async function loadLeads() {
+    const box = document.getElementById("ld-list");
+    try {
+      const data = await apiFetch(`/api/leads/${qs({ project_id: state.projectId })}`);
+      const leads = data.leads || [];
+      if (!leads.length) {
+        box.innerHTML = `<div class="empty-state">No leads saved yet. Add one above or create a Manual Draft in Emails &amp; AI Gen.</div>`;
+        return;
+      }
+      box.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Lead</th>
+                <th>Company</th>
+                <th>Country / Timezone</th>
+                <th>Consent / Reply</th>
+                <th>Added</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${leads
+                .map(
+                  (l) => `<tr>
+                    <td><strong>${esc(l.name || l.email)}</strong><br/><span class="stat-sub">${esc(l.email)}</span></td>
+                    <td>${esc(l.company_name || "—")}</td>
+                    <td>${esc(l.country || "—")}<br/><span class="stat-sub">${esc(l.timezone || "Auto")}</span></td>
+                    <td>
+                      ${l.consent ? statusBadge("verified") : statusBadge("inactive")}
+                      ${l.replied ? `<span class="badge badge-green">replied</span>` : ""}
+                    </td>
+                    <td><span class="stat-sub">${fmtDate(l.created_at)}</span></td>
+                    <td>
+                      <div class="actions-row">
+                        <button class="btn btn-xs" data-act="toggle-reply" data-id="${l.id}" data-rep="${l.replied}">${l.replied ? "Unmark Replied" : "Mark Replied"}</button>
+                        <button class="btn btn-xs btn-danger" data-act="del" data-id="${l.id}">Delete</button>
+                      </div>
+                    </td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+
+      box.querySelectorAll("button[data-act]").forEach((btn) => {
+        const id = btn.dataset.id;
+        const act = btn.dataset.act;
+        btn.onclick = async () => {
+          try {
+            if (act === "toggle-reply") {
+              const nextVal = btn.dataset.rep !== "true";
+              await apiFetch(`/api/leads/${id}`, { method: "PATCH", body: { replied: nextVal } });
+              toast(`Lead marked ${nextVal ? "replied" : "unreplied"}`, "success");
+              loadLeads();
+            } else if (act === "del") {
+              await apiFetch(`/api/leads/${id}`, { method: "DELETE" });
+              toast("Lead deleted", "success");
+              loadLeads();
+            }
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        };
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
+    }
+  }
+
+  document.getElementById("ld-create-form").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await apiFetch("/api/leads/", {
+        method: "POST",
+        body: {
+          email: document.getElementById("ld-email").value.trim(),
+          name: document.getElementById("ld-name").value.trim(),
+          company_name: document.getElementById("ld-company").value.trim(),
+          country: document.getElementById("ld-country").value.trim(),
+          timezone: document.getElementById("ld-tz").value.trim(),
+          consent: document.getElementById("ld-consent").checked,
+          project_id: state.projectId || null,
+        },
+      });
+      toast("Lead saved", "success");
+      document.getElementById("ld-create-form").reset();
+      document.getElementById("ld-consent").checked = true;
+      loadLeads();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  document.getElementById("ld-bulk-btn").onclick = async () => {
+    const raw = document.getElementById("ld-bulk-txt").value.trim();
+    if (!raw) return toast("Paste CSV lines first", "warning");
+    const leads = raw
+      .split(/\r?\n/)
+      .map((line) => line.split(",").map((s) => s.trim()))
+      .filter((parts) => parts[0] && parts[0].includes("@"))
+      .map((parts) => ({
+        email: parts[0],
+        name: parts[1] || "",
+        company_name: parts[2] || "",
+        country: parts[3] || "",
+        consent: true,
+      }));
+    if (!leads.length) return toast("No valid email rows found", "warning");
+    try {
+      const res = await apiFetch("/api/leads/import", {
+        method: "POST",
+        body: { project_id: state.projectId || null, leads },
+      });
+      toast(`Imported ${res.imported} lead(s) (skipped ${res.skipped})`, "success");
+      document.getElementById("ld-bulk-txt").value = "";
+      loadLeads();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
+  document.getElementById("ld-reload-btn").onclick = loadLeads;
+  if (state.token) await loadLeads();
+}

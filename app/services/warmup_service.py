@@ -20,7 +20,7 @@ import secrets
 import smtplib
 import uuid
 from datetime import datetime, timezone, timedelta, date as date_type
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import select, func, and_, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -173,6 +173,7 @@ class WarmupService:
         opened_count = 0
         replied_count = 0
         detected_dsns: List[Dict[str, str]] = []
+        detected_replies: List[Dict[str, Any]] = []
 
         def _do_imap_sync():
             nonlocal rescued_count, opened_count, replied_count
@@ -261,6 +262,22 @@ class WarmupService:
                                             conn.store(d_num, "+FLAGS", "(\\Seen)")
                         except Exception as dsn_err:
                             logger.debug(f"DSN scan note for {sender.email}: {dsn_err}")
+
+                    # Standalone Reply Detection: PEEK headers for In-Reply-To / References without altering \Unseen flags
+                    try:
+                        r_res, r_nums = conn.search(None, 'HEADER In-Reply-To "" UNSEEN')
+                        if r_res == "OK" and r_nums[0]:
+                            for r_num in r_nums[0].split()[:25]:
+                                fp_res, rp_data = conn.fetch(
+                                    r_num,
+                                    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT IN-REPLY-TO REFERENCES AUTO-SUBMITTED X-GTMR-WARMUP)])",
+                                )
+                                if fp_res == "OK" and rp_data and isinstance(rp_data[0], tuple):
+                                    parsed_reply = cls._parse_inbound_reply_headers(rp_data[0][1], sender.email)
+                                    if parsed_reply:
+                                        detected_replies.append(parsed_reply)
+                    except Exception as rep_err:
+                        logger.debug(f"Reply scan note for {sender.email}: {rep_err}")
             finally:
                 if conn:
                     try:
@@ -277,6 +294,12 @@ class WarmupService:
                 await cls.process_bounce_dsn(db, sender, dsn_info)
             except Exception as dsn_proc_err:
                 logger.warning(f"Failed to process async DSN bounce for {sender.email}: {dsn_proc_err}")
+
+        for reply_info in detected_replies:
+            try:
+                await cls.process_inbound_reply(db, sender, reply_info)
+            except Exception as rep_proc_err:
+                logger.warning(f"Failed to process inbound reply for {sender.email}: {rep_proc_err}")
 
         if rescued_count > 0:
             sender.spam_rescued_count = (sender.spam_rescued_count or 0) + rescued_count
@@ -418,6 +441,105 @@ class WarmupService:
 
         await db.flush()
         logger.warning(f"📛 Async IMAP DSN bounce recorded for {bounced_email} (sender={sender.email})")
+        return True
+
+    @staticmethod
+    def _parse_inbound_reply_headers(raw_header_bytes: bytes, sender_email: str) -> Optional[Dict[str, Any]]:
+        """Parse email headers for genuine human replies matching In-Reply-To/References."""
+        from email.utils import parseaddr
+        msg = email.message_from_bytes(raw_header_bytes)
+        if msg.get("X-GTMR-Warmup"):
+            return None
+        auto_sub = (msg.get("Auto-Submitted") or "").strip().lower()
+        if auto_sub and auto_sub != "no":
+            return None
+
+        _, from_addr = parseaddr(msg.get("From") or "")
+        from_email = (from_addr or "").strip().lower()
+        if not from_email or "@" not in from_email:
+            return None
+        if from_email == (sender_email or "").strip().lower():
+            return None
+        if any(x in from_email for x in ("mailer-daemon", "postmaster", "no-reply", "noreply")):
+            return None
+
+        in_reply_to = (msg.get("In-Reply-To") or "").strip()
+        references = (msg.get("References") or "").strip()
+        ref_ids = set(re.findall(r"<[^>]+>", f"{in_reply_to} {references}"))
+        if not ref_ids:
+            return None
+
+        return {
+            "from_email": from_email,
+            "subject": (msg.get("Subject") or "").strip(),
+            "ref_ids": list(ref_ids),
+        }
+
+    @classmethod
+    async def process_inbound_reply(
+        cls, db: AsyncSession, sender: SenderIdentity, reply_info: Dict[str, Any]
+    ) -> bool:
+        """Mark matching sent job + LocalLead as replied so follow-ups automatically stop."""
+        from app.models.local_lead import LocalLead
+        from app.models.email_tracking_event import EmailTrackingEvent
+
+        from_email = (reply_info.get("from_email") or "").strip().lower()
+        ref_ids = set(reply_info.get("ref_ids") or [])
+        if not from_email or not ref_ids:
+            return False
+
+        jobs = (await db.execute(
+            select(EmailSendJob)
+            .where(
+                EmailSendJob.client_id == sender.client_id,
+                EmailSendJob.recipient_email == from_email,
+                EmailSendJob.status == "sent",
+            )
+            .order_by(EmailSendJob.sent_at.desc())
+            .limit(10)
+        )).scalars().all()
+
+        matched_job = None
+        for job in jobs:
+            smtp_mid = ((job.smtp_response or {}).get("message_id") or "").strip()
+            if smtp_mid and smtp_mid in ref_ids:
+                matched_job = job
+                break
+        if not matched_job and jobs and (reply_info.get("subject") or "").lower().startswith("re:"):
+            matched_job = jobs[0]
+
+        if not matched_job:
+            return False
+
+        now = datetime.now(timezone.utc)
+        meta = dict(matched_job.metadata_ or {})
+        already_recorded = bool(meta.get("replied"))
+        meta["replied"] = True
+        meta["replied_at"] = now.isoformat()
+        matched_job.metadata_ = meta
+
+        leads = (await db.execute(
+            select(LocalLead).where(
+                LocalLead.client_id == sender.client_id,
+                LocalLead.email == from_email,
+            )
+        )).scalars().all()
+        for ld in leads:
+            ld.replied = True
+            ld.replied_at = ld.replied_at or now
+
+        if not already_recorded:
+            db.add(EmailTrackingEvent(
+                client_id=matched_job.client_id,
+                send_job_id=matched_job.id,
+                email_draft_id=matched_job.email_draft_id,
+                record_id=matched_job.record_id,
+                event_type="reply",
+                event_data={"source": "imap_reply", "from_email": from_email},
+            ))
+
+        await db.flush()
+        logger.info(f"💬 Inbound reply recorded from {from_email} — follow-ups stopped")
         return True
 
     @classmethod
