@@ -10,7 +10,7 @@ from typing import Optional, Dict, Any
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from fastapi import APIRouter, Request, HTTPException, Depends
-from fastapi.responses import Response, RedirectResponse
+from fastapi.responses import Response, RedirectResponse, HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +20,7 @@ from app.database import get_db
 from app.models.email_send_job import EmailSendJob
 from app.models.email_tracking_event import EmailTrackingEvent
 from app.models.email_draft import EmailDraft
+from app.models.email_suppression import EmailSuppression
 
 logger = logging.getLogger(__name__)
 
@@ -291,3 +292,130 @@ async def track_click(
         redirect_url = url
 
     return RedirectResponse(url=redirect_url, status_code=302)
+
+
+async def record_unsubscribe(
+    db: AsyncSession,
+    tracking_id: str,
+    user_agent: Optional[str] = None,
+    ip: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Record an unsubscribe tracking event and suppress the recipient email."""
+    try:
+        tid = uuid.UUID(str(tracking_id).strip())
+    except (ValueError, AttributeError):
+        return {"success": False, "message": "Invalid tracking_id"}
+
+    job = (await db.execute(
+        select(EmailSendJob).where(
+            or_(EmailSendJob.tracking_id == tid, EmailSendJob.id == tid)
+        )
+    )).scalar_one_or_none()
+
+    if not job:
+        draft = (await db.execute(
+            select(EmailDraft).where(
+                or_(
+                    EmailDraft.ai_metadata["tracking_id"].astext == str(tracking_id),
+                    EmailDraft.context_snapshot["tracking_id"].astext == str(tracking_id),
+                )
+            ).order_by(EmailDraft.created_at.desc()).limit(1)
+        )).scalar_one_or_none()
+        if draft:
+            job = (await db.execute(
+                select(EmailSendJob)
+                .where(EmailSendJob.email_draft_id == draft.id)
+                .order_by(EmailSendJob.created_at.desc())
+                .limit(1)
+            )).scalar_one_or_none()
+
+    if not job:
+        logger.warning(f"Unsubscribe: EmailSendJob not found for tid={tracking_id}")
+        return {"success": False, "message": "Send job not found"}
+
+    recipient = (job.recipient_email or "").strip().lower()
+    payload_data: Dict[str, Any] = {}
+    if user_agent:
+        payload_data["user_agent"] = str(user_agent)[:300]
+    if ip:
+        payload_data["ip"] = str(ip)[:100]
+
+    event = EmailTrackingEvent(
+        client_id=job.client_id,
+        send_job_id=job.id,
+        email_draft_id=job.email_draft_id,
+        record_id=job.record_id,
+        event_type="unsubscribe",
+        event_data=payload_data,
+    )
+    db.add(event)
+
+    already_suppressed = False
+    if recipient:
+        existing_sup = (await db.execute(
+            select(EmailSuppression).where(
+                EmailSuppression.client_id == job.client_id,
+                EmailSuppression.email == recipient,
+            ).limit(1)
+        )).scalar_one_or_none()
+        if existing_sup:
+            already_suppressed = True
+        else:
+            db.add(EmailSuppression(
+                client_id=job.client_id,
+                email=recipient,
+                reason="unsubscribe",
+                source="tracking_link",
+                notes=f"One-click unsubscribe via tracking_id={tracking_id}",
+            ))
+
+    await db.commit()
+    logger.info(f"Recorded unsubscribe for {recipient or tracking_id} (job={job.id})")
+    return {
+        "success": True,
+        "email": recipient,
+        "already_suppressed": already_suppressed,
+    }
+
+
+@router.get("/t/u/{tracking_id}", summary="Unsubscribe confirmation page", include_in_schema=False)
+@router.get("/t/u/{tracking_id}/", summary="Unsubscribe confirmation page trailing slash", include_in_schema=False)
+async def unsubscribe_get(
+    tracking_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Handle recipient clicking the unsubscribe link in an email."""
+    ua = request.headers.get("user-agent", "")
+    ip = request.client.host if request.client else ""
+    res = await record_unsubscribe(db=db, tracking_id=tracking_id, user_agent=ua, ip=ip)
+    msg = (
+        "You have been unsubscribed and will no longer receive outreach emails from us."
+        if res.get("success")
+        else "This unsubscribe link is invalid or has already expired."
+    )
+    html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Unsubscribe</title></head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:480px;margin:64px auto;padding:24px;text-align:center;color:#1e293b;">
+  <h2 style="margin-bottom:8px;">Email Preferences Updated</h2>
+  <p style="color:#475569;line-height:1.6;">{msg}</p>
+</body></html>"""
+    return HTMLResponse(content=html, status_code=200)
+
+
+@router.post("/t/u/{tracking_id}", summary="RFC 8058 one-click unsubscribe", include_in_schema=False)
+@router.post("/t/u/{tracking_id}/", summary="RFC 8058 one-click unsubscribe trailing slash", include_in_schema=False)
+async def unsubscribe_post(
+    tracking_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Handle RFC 8058 one-click POST unsubscribe from mail clients (Gmail/Yahoo/Outlook)."""
+    ua = request.headers.get("user-agent", "")
+    ip = request.client.host if request.client else ""
+    res = await record_unsubscribe(db=db, tracking_id=tracking_id, user_agent=ua, ip=ip)
+    return {
+        "success": bool(res.get("success")),
+        "status": "unsubscribed" if res.get("success") else "not_found",
+        "email": res.get("email"),
+    }

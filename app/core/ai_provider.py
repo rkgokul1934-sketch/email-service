@@ -198,14 +198,15 @@ _FORMATTING_RULES = """
 FORMATTING & QUALITY RULES (apply to every email, always):
 F1. Separate paragraphs with a blank line (double newline \\n\\n). Never write a wall of text.
 F2. For any listable content (product features, pain points, key benefits, steps), use a clean bulleted list — one item per line, each starting with `•`. Minimum 2 items to make a list.
-F3. Use **bold** (double-asterisk markdown) to highlight key numbers, stats, product names, or compelling claims. E.g. `**100% free**`, `**AI-powered**`, `**2x faster**`. Use sparingly — 1-3 highlights per email maximum.
-F4. Subject line: under 60 characters, specific to the lead/company, curiosity-driving but NOT clickbait. No generic phrases like "Quick question" or "Following up".
+F3. Use **bold** (double-asterisk markdown) to highlight key numbers, stats, product names, or specific metrics. E.g. `**15-minute**`, `**Q2 metrics**`, `**2x faster**`. Use sparingly — 1-3 highlights per email maximum.
+F4. Subject line: under 60 characters, specific to the lead/company, curiosity-driving but NOT clickbait. No generic phrases like "Quick question" or "Following up", and NEVER start a cold outreach subject with fake "Re:" or "Fwd:" prefixes.
 F5. Opening hook: The first sentence after the greeting must immediately hook the reader — reference something specific about their company, a real pain point, or a surprising stat. Never start with "I hope this email finds you well" or "My name is...".
 F6. CTA: Every email MUST end with exactly ONE clear, low-friction call-to-action. A single question is ideal (e.g., "Would a 15-minute call make sense this week?"). Never include multiple asks.
-F7. Anti-spam: NEVER use ALL-CAPS words, excessive exclamation marks, "URGENT", "LIMITED TIME", "ACT NOW", or any high-pressure sales language. Write like a thoughtful human, not a promotional blast.
-F8. Natural personalisation: Every email must reference at least one specific, concrete detail about the lead's company (from their website, CRM data, or context). Generic emails are unacceptable.
+F7. Anti-spam: NEVER use ALL-CAPS words, excessive exclamation marks, deceptive promises, or spam trigger phrases ("100% free", "free trial", "URGENT", "LIMITED TIME", "ACT NOW", "GUARANTEED", "CLICK HERE", "RISK-FREE"). Write like a thoughtful human, not a promotional blast.
+F8. Natural personalisation: Every email must reference at least one specific, concrete detail about the lead's company (from their website, CRM data, or context) and use their real name when known. Generic or placeholder text is unacceptable.
 F9. Length: 3-5 short paragraphs maximum. Each paragraph 1-3 sentences. Concise always wins.
-F10. Never start the body with your company name or who you are. Lead with VALUE or RELEVANCE to the recipient.""".strip()
+F10. Never start the body with your company name or who you are. Lead with VALUE or RELEVANCE to the recipient.
+F11. Links & URLs: When including a link, ONLY use genuine HTTPS company domain links (`https://...`). NEVER use URL shorteners (bit.ly, tinyurl.com, t.co, etc.), plain `http://` links, or misleading anchor text.""".strip()
 
 
 
@@ -464,7 +465,7 @@ Reference prior emails naturally. If prior emails were sent with no reply, ackno
         # Dynamic primary URL selection based on email_type
         if email_type == "cold_outreach":
             primary_url = demo_url or main_website
-            cta_url_instruction = f"Incorporate our demo walkthrough link ({primary_url}) in a soft, low-friction CTA (e.g. 'You can see a quick 2-minute walkthrough here: {primary_url}')."
+            cta_url_instruction = f"Optionally include our verified HTTPS link ({primary_url}) in a soft CTA, or keep the first cold outreach email completely link-free for higher inbox placement."
         elif email_type == "follow_up":
             primary_url = pricing_url or demo_url or main_website
             cta_url_instruction = f"Incorporate our pricing/plans or demo link ({primary_url}) in your CTA."
@@ -680,7 +681,7 @@ CRITICAL SCOPING RULE: Each placeholder below has its own rules. These rules are
 3. Match tone: {tone}.
 4. Keep each block concise so it flows naturally with the surrounding template text.
 5. If this is a follow-up (email type: {email_type}), do NOT repeat angles already used in prior emails.
-6. Subject line placeholder (if any): make it specific to this lead, under 60 chars, curiosity-driving.
+6. Subject line placeholder (if any): make it specific to this lead, under 60 chars, curiosity-driving, and NEVER start cold outreach with fake "Re:"/"Fwd:" or promotional spam words.
 7. CTA block (if any): ONE question only, low-friction, specific — e.g. "Would a 15-minute walkthrough make sense this week?"
 8. NEVER write any sign-offs, greetings, "Best,", sender names, or company names in the content blocks. The scaffold template handles these — you must not duplicate them.
 9. NEVER start a block with "I" or "We" — lead with the recipient's context or pain point.

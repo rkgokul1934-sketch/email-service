@@ -15,6 +15,7 @@ from email.mime.text import MIMEText
 import imaplib
 import logging
 import random
+import re
 import secrets
 import smtplib
 import uuid
@@ -171,6 +172,7 @@ class WarmupService:
         rescued_count = 0
         opened_count = 0
         replied_count = 0
+        detected_dsns: List[Dict[str, str]] = []
 
         def _do_imap_sync():
             nonlocal rescued_count, opened_count, replied_count
@@ -237,13 +239,28 @@ class WarmupService:
                                 conn.store(num, "+FLAGS", "(\\Seen \\Flagged)")
                                 opened_count += 1
 
-                                # Check reply probability
+                                 # Check reply probability
                                 reply_prob = sender.warmup_reply_rate or 40
                                 if random.randint(1, 100) <= reply_prob and token:
                                     # Queue immediate or synchronous reply
                                     success = cls._send_warmup_reply_sync(sender, from_addr, subject, msg_id, token)
                                     if success:
                                         replied_count += 1
+
+                    # Phase 5: Scan INBOX for unread async MAILER-DAEMON / postmaster bounce DSNs
+                    for dsn_query in ('FROM "MAILER-DAEMON" UNSEEN', 'FROM "postmaster" UNSEEN'):
+                        try:
+                            d_res, d_nums = conn.search(None, dsn_query)
+                            if d_res == "OK" and d_nums[0]:
+                                for d_num in d_nums[0].split()[:20]:
+                                    f_res, d_data = conn.fetch(d_num, "(RFC822)")
+                                    if f_res == "OK" and d_data and isinstance(d_data[0], tuple):
+                                        parsed_dsn = cls._parse_dsn_bounce(d_data[0][1])
+                                        if parsed_dsn:
+                                            detected_dsns.append(parsed_dsn)
+                                            conn.store(d_num, "+FLAGS", "(\\Seen)")
+                        except Exception as dsn_err:
+                            logger.debug(f"DSN scan note for {sender.email}: {dsn_err}")
             finally:
                 if conn:
                     try:
@@ -255,11 +272,153 @@ class WarmupService:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, _do_imap_sync)
 
+        for dsn_info in detected_dsns:
+            try:
+                await cls.process_bounce_dsn(db, sender, dsn_info)
+            except Exception as dsn_proc_err:
+                logger.warning(f"Failed to process async DSN bounce for {sender.email}: {dsn_proc_err}")
+
         if rescued_count > 0:
             sender.spam_rescued_count = (sender.spam_rescued_count or 0) + rescued_count
             await db.flush()
 
         return rescued_count, opened_count, replied_count
+
+    @staticmethod
+    def _parse_dsn_bounce(raw_bytes: bytes) -> Optional[Dict[str, str]]:
+        """Parse an RFC 3464 bounce DSN email and return bounced recipient + diagnostic info."""
+        try:
+            msg = email.message_from_bytes(raw_bytes)
+        except Exception:
+            return None
+
+        content_type = (msg.get_content_type() or "").lower()
+        from_hdr = (msg.get("From") or "").lower()
+        subj_hdr = (msg.get("Subject") or "").lower()
+        is_dsn = (
+            content_type == "multipart/report"
+            or "mailer-daemon" in from_hdr
+            or "postmaster" in from_hdr
+            or "delivery status notification" in subj_hdr
+            or "undelivered" in subj_hdr
+            or "returned mail" in subj_hdr
+        )
+        if not is_dsn:
+            return None
+
+        bounced_email = ""
+        diagnostic = ""
+        orig_msg_id = (msg.get("In-Reply-To") or "").strip()
+        text_chunks: List[str] = []
+
+        for part in msg.walk():
+            ptype = (part.get_content_type() or "").lower()
+            try:
+                payload = part.get_payload(decode=True)
+                part_text = payload.decode("utf-8", errors="ignore") if payload else str(part.get_payload() or "")
+            except Exception:
+                part_text = ""
+
+            if ptype == "message/delivery-status" or "final-recipient:" in part_text.lower():
+                m_recip = re.search(
+                    r"(?:Final-Recipient|Original-Recipient)\s*:\s*(?:rfc822\s*;)?\s*([^\s<>\"';\r\n]+@[^\s<>\"';\r\n]+)",
+                    part_text,
+                    re.IGNORECASE,
+                )
+                if m_recip:
+                    bounced_email = m_recip.group(1).strip().lower()
+                m_diag = re.search(r"Diagnostic-Code\s*:\s*([^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*)", part_text, re.IGNORECASE)
+                if m_diag:
+                    diagnostic = re.sub(r"\s+", " ", m_diag.group(1)).strip()
+            if not orig_msg_id and ptype in ("message/rfc822", "text/rfc822-headers"):
+                m_mid = re.search(r"Message-ID\s*:\s*(<[^>]+>)", part_text, re.IGNORECASE)
+                if m_mid:
+                    orig_msg_id = m_mid.group(1).strip()
+            if part_text:
+                text_chunks.append(part_text)
+
+        if not bounced_email:
+            combined = "\n".join(text_chunks)
+            m_fallback = re.search(
+                r"(?:failed|undeliverable|rejected|bounced).*?([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+                combined,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if m_fallback:
+                bounced_email = m_fallback.group(1).strip().lower()
+
+        if not bounced_email:
+            return None
+
+        return {
+            "bounced_email": bounced_email,
+            "diagnostic_code": (diagnostic or "Async IMAP DSN bounce detected")[:500],
+            "original_message_id": orig_msg_id,
+        }
+
+    @classmethod
+    async def process_bounce_dsn(
+        cls, db: AsyncSession, sender: SenderIdentity, dsn_info: Dict[str, str]
+    ) -> bool:
+        """Mark matching EmailSendJob + EmailDraft as bounced and add EmailSuppression."""
+        from app.models.email_draft import EmailDraft
+        from app.models.email_suppression import EmailSuppression
+        from app.models.email_tracking_event import EmailTrackingEvent
+
+        bounced_email = (dsn_info.get("bounced_email") or "").strip().lower()
+        if not bounced_email:
+            return False
+
+        job = (await db.execute(
+            select(EmailSendJob)
+            .where(
+                EmailSendJob.sender_id == sender.id,
+                EmailSendJob.recipient_email == bounced_email,
+                EmailSendJob.status == "sent",
+            )
+            .order_by(EmailSendJob.sent_at.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+
+        diag = dsn_info.get("diagnostic_code", "Async IMAP DSN bounce")
+        if job:
+            job.status = "bounced"
+            job.error_message = diag[:500]
+
+            draft = (await db.execute(
+                select(EmailDraft).where(EmailDraft.id == job.email_draft_id)
+            )).scalar_one_or_none()
+            if draft:
+                draft.status = "bounced"
+
+            db.add(EmailTrackingEvent(
+                client_id=job.client_id,
+                send_job_id=job.id,
+                email_draft_id=job.email_draft_id,
+                record_id=job.record_id,
+                event_type="bounce",
+                event_data={"source": "imap_dsn", "diagnostic_code": diag[:300]},
+            ))
+
+        existing_sup = (await db.execute(
+            select(EmailSuppression).where(
+                EmailSuppression.client_id == sender.client_id,
+                EmailSuppression.email == bounced_email,
+            ).limit(1)
+        )).scalar_one_or_none()
+
+        if not existing_sup:
+            db.add(EmailSuppression(
+                client_id=sender.client_id,
+                email=bounced_email,
+                reason="bounce",
+                source="imap_dsn",
+                notes=diag[:300],
+            ))
+
+        await db.flush()
+        logger.warning(f"📛 Async IMAP DSN bounce recorded for {bounced_email} (sender={sender.email})")
+        return True
 
     @classmethod
     def _send_warmup_reply_sync(cls, recipient: SenderIdentity, original_from: str, orig_subject: str, orig_msg_id: str, token: str) -> bool:
@@ -554,6 +713,14 @@ class WarmupService:
                 decision = "advance"
                 logger.info(f"📈 Warmup Advanced for {sender.email}: Day {next_day}/{total_days} — limit={sender.daily_limit}/day")
 
+        inbox_placement_rate = round(
+            max(0.0, (total_sent - rescues) / total_sent * 100), 1
+        ) if total_sent > 0 else 100.0
+        sender.stats = {
+            **(sender.stats or {}),
+            "inbox_placement_rate": inbox_placement_rate,
+        }
+
         # Record WarmUpLog row
         w_log = WarmUpLog(
             client_id=sender.client_id,
@@ -582,4 +749,5 @@ class WarmupService:
             "daily_limit": sender.daily_limit,
             "bounces": bounces,
             "total_sent": total_sent,
+            "inbox_placement_rate": inbox_placement_rate,
         }
