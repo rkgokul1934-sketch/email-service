@@ -169,11 +169,26 @@ Best,
     };
   }
 
-  function openPreviewModal(t) {
+  async function openPreviewModal(t) {
+    const defaultPid = state.projectId || t.project_id || "00000000-0000-0000-0000-000000000000";
+    let leadOpts = `<option value="">— Paste Lead UUID or pick saved lead —</option>`;
+    let leadsMap = {};
+    try {
+      const ld = await apiFetch("/api/leads/");
+      for (const l of ld.leads || []) {
+        leadsMap[l.id] = l;
+        leadOpts += `<option value="${esc(l.id)}">${esc(l.name || l.email)} (${esc(l.email)})</option>`;
+      }
+    } catch (_) {}
+
     const wrap = document.createElement("div");
     wrap.innerHTML = `
       <div class="form-grid" style="margin-bottom:10px">
-        <div class="form-group"><label>Project ID*</label><input id="pv-pid" value="${esc(state.projectId || t.project_id || "")}" /></div>
+        <div class="form-group" style="grid-column: 1 / -1">
+          <label>Quick-Pick Saved Lead</label>
+          <select id="pv-lead-sel">${leadOpts}</select>
+        </div>
+        <div class="form-group"><label>Project ID*</label><input id="pv-pid" value="${esc(defaultPid)}" /></div>
         <div class="form-group"><label>Record ID*</label><input id="pv-rid" placeholder="Lead UUID" /></div>
       </div>
       <div class="actions-row" style="margin-bottom:12px">
@@ -183,6 +198,14 @@ Best,
       <div id="pv-out"></div>
     `;
     openModal(`Preview — ${t.name}`, wrap);
+
+    wrap.querySelector("#pv-lead-sel").onchange = (ev) => {
+      const l = leadsMap[ev.target.value];
+      if (l) {
+        wrap.querySelector("#pv-rid").value = l.id;
+        if (l.project_id) wrap.querySelector("#pv-pid").value = l.project_id;
+      }
+    };
 
     wrap.querySelector("#pv-static").onclick = async () => {
       try {
@@ -242,9 +265,8 @@ Best,
   };
 
   document.getElementById("tpl-vars-btn").onclick = async () => {
-    if (!state.projectId) return toast("Set Project ID in top bar first", "warning");
     try {
-      const res = await apiFetch(`/api/templates/variables${qs({ project_id: state.projectId })}`);
+      const res = await apiFetch(`/api/templates/variables${qs({ project_id: state.projectId || undefined })}`);
       openModal("Campaign Template Variables", `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`);
     } catch (e) { toast(e.message, "error"); }
   };

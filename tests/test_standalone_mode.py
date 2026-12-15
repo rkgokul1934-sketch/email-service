@@ -289,6 +289,157 @@ class TestStandaloneMode(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_documents_upload_and_templates_preview_work_locally(self):
+        import io
+        from app.models.email_template import EmailTemplate
+
+        # 1. Documents upload succeeds when gtmr_client.get_projects returns []
+        with patch("app.gtmr_client.gtmr_client.get_projects", new=AsyncMock(return_value=[])), \
+             patch("app.api.documents.UPLOAD_ROOT", "./uploads_test_tmp"):
+            import shutil
+            try:
+                up = self.client.post(
+                    "/api/v1/email-service/api/documents/upload",
+                    headers=self.headers,
+                    data={"name": "Deck", "description": "Brochure", "project_ids": str(uuid.uuid4())},
+                    files={"file": ("deck.pdf", io.BytesIO(b"%PDF-1.4 test"), "application/pdf")},
+                )
+                self.assertEqual(up.status_code, 200, up.text)
+                self.assertEqual(up.json()["original_filename"], "deck.pdf")
+            finally:
+                shutil.rmtree("./uploads_test_tmp", ignore_errors=True)
+
+        # 2. Templates /variables and /preview resolve from LocalLead without Core API
+        async def _setup_tpl():
+            lead_id = uuid.uuid4()
+            tpl_id = uuid.uuid4()
+            proj_id = uuid.uuid4()
+            async with self.SessionLocal() as db:
+                db.add(LocalLead(
+                    id=lead_id,
+                    client_id=self.client_id,
+                    project_id=proj_id,
+                    email="elena@acme.io",
+                    name="Elena Vance",
+                    company_name="Acme IO",
+                    custom_fields={"industry": "FinTech"},
+                ))
+                db.add(EmailTemplate(
+                    id=tpl_id,
+                    client_id=self.client_id,
+                    name="Local Tpl",
+                    subject="Idea for {{company_name}}",
+                    body="Hi {{first_name}}, saw {{company_name}} in {{industry}}.\n\nBest,\n{{sender_name}}",
+                    variables=["company_name", "first_name", "industry", "sender_name"],
+                    is_active=True,
+                ))
+                await db.commit()
+            return str(proj_id), str(lead_id), str(tpl_id)
+
+        proj_id, lead_id, tpl_id = asyncio.run(_setup_tpl())
+        with patch("app.api.templates.gtmr_client.get_service_token", new=AsyncMock(return_value=None)):
+            vars_res = self.client.get("/api/v1/email-service/api/templates/variables", headers=self.headers)
+            self.assertEqual(vars_res.status_code, 200)
+            keys = {v["key"] for v in vars_res.json()["variables"]}
+            self.assertIn("company_name", keys)
+            self.assertIn("industry", keys)
+
+            pv = self.client.post(
+                f"/api/v1/email-service/api/templates/{tpl_id}/preview",
+                headers=self.headers,
+                json={"project_id": proj_id, "record_id": lead_id},
+            )
+            self.assertEqual(pv.status_code, 200, pv.text)
+            self.assertEqual(pv.json()["rendered_subject"], "Idea for Acme IO")
+            self.assertIn("FinTech", pv.json()["rendered_body"])
+
+    def test_sqlite_queue_fallbacks_and_local_tracking_base_url(self):
+        from datetime import timedelta
+        from app.core.local_redis import LocalMemoryRedis
+        from app.services.email_queue_service import EmailQueueService
+
+        async def _run():
+            lead_id = uuid.uuid4()
+            proj_id = uuid.uuid4()
+            sender_id = uuid.uuid4()
+            draft_id = uuid.uuid4()
+            job_id = uuid.uuid4()
+            tid = uuid.uuid4()
+            mem_r = LocalMemoryRedis()
+
+            async with self.SessionLocal() as db:
+                db.add(LocalLead(
+                    id=lead_id, client_id=self.client_id, project_id=proj_id,
+                    email="r@example.com", name="R Lead",
+                ))
+                db.add(LocalLead(
+                    id=uuid.uuid4(), client_id=self.client_id, project_id=proj_id,
+                    email="new_unemailed@example.com", name="New Lead",
+                ))
+                db.add(EmailDraft(
+                    id=uuid.uuid4(), client_id=self.client_id, project_id=proj_id,
+                    record_id=uuid.uuid4(), email_type="cold_outreach",
+                    subject="Stale", body="Hi R,\n\nTest\n\nBest,\nA",
+                    status="draft", ai_metadata={"confidence_score": 40},
+                    created_at=datetime.now(timezone.utc) - timedelta(days=10),
+                ))
+                db.add(SenderIdentity(
+                    id=sender_id, client_id=self.client_id,
+                    email="alex@acme.dev", domain="acme.dev",
+                    smtp_host="smtp.acme.dev", smtp_username="alex@acme.dev",
+                    smtp_password_encrypted="enc", is_active=True, is_verified=True,
+                ))
+                db.add(EmailDraft(
+                    id=draft_id, client_id=self.client_id, project_id=proj_id,
+                    record_id=lead_id, email_type="cold_outreach",
+                    subject="Check tracking",
+                    body="Hi R,\n\nSee [Demo](https://acme.dev/demo).\n\nBest,\nAlex",
+                    status="approved", sender_id=sender_id,
+                    context_snapshot={"standalone": True},
+                ))
+                db.add(EmailSendJob(
+                    id=job_id, client_id=self.client_id, project_id=proj_id,
+                    email_draft_id=draft_id, sender_id=sender_id, record_id=lead_id,
+                    recipient_email="r@example.com", tracking_id=tid, status="queued",
+                ))
+                await db.commit()
+
+                names, emails = await EmailService._resolve_record_contacts(
+                    db, [SimpleNamespace(record_id=lead_id, context_snapshot={})], [str(lead_id)], None
+                )
+                self.assertEqual(names[str(lead_id)], "R Lead")
+                self.assertEqual(emails[str(lead_id)], "r@example.com")
+
+            # Test SQLite queue fallbacks
+            with patch("app.services.email_queue_service.AsyncSessionFactory", self.SessionLocal), \
+                 patch.object(EmailQueueService, "get_redis", new=AsyncMock(return_value=mem_r)), \
+                 patch("app.services.email_queue_service.gtmr_client.get_projects", new=AsyncMock(return_value=[])):
+                low_ids = await EmailQueueService.scan_low_confidence_drafts()
+                self.assertEqual(len(low_ids), 1)
+                rej = await EmailQueueService.auto_reject_stale_drafts(stale_after_days=7)
+                self.assertEqual(rej, 1)
+                scanned = await EmailQueueService.scan_for_eligible()
+                self.assertEqual(scanned, 1)
+
+            # Test standalone process_one routes pixel & click to BASE_URL instead of dev.gtmer.ai
+            captured = {}
+
+            def _fake_smtp(sender, recipient_email, subject, html_body, plain_body="", attachments=None, **kwargs):
+                captured["html"] = html_body
+                return {"success": True, "message_id": "<local-test@acme.dev>", "attachments_count": 0}
+
+            with patch("app.services.email_sender_service.AsyncSessionFactory", self.SessionLocal), \
+                 patch.object(EmailSenderService, "get_redis", new=AsyncMock(return_value=mem_r)), \
+                 patch.object(EmailSenderService, "_get_policy", new=AsyncMock(return_value={"tracking": {"open_tracking": True, "click_tracking": True, "unsubscribe_link": True}})), \
+                 patch.object(EmailSenderService, "_check_rate_limits", new=AsyncMock(return_value=None)), \
+                 patch.object(EmailSenderService, "_send_smtp", side_effect=_fake_smtp):
+                await EmailSenderService.process_one()
+                self.assertIn(f"http://localhost:8001/api/v1/email-service/t/o/{tid}.png", captured["html"])
+                self.assertIn(f"http://localhost:8001/api/v1/email-service/t/c/{tid}/", captured["html"])
+                self.assertNotIn("dev.gtmer.ai", captured["html"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

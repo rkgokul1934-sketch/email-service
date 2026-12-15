@@ -140,13 +140,14 @@ async def upload_document(
     if project_ids:
         p_ids = [uuid.UUID(p.strip()) for p in project_ids.split(",") if p.strip()]
         
-        # Validate permissions
+        # Validate permissions against Core API only when Core API returns projects
         from app.gtmr_client import gtmr_client
         user_projects = await gtmr_client.get_projects(token=user.token)
-        allowed_ids = {str(p["id"]) for p in user_projects}
-        for pid in p_ids:
-            if str(pid) not in allowed_ids:
-                raise HTTPException(403, f"You do not have permission for project {pid}")
+        if user_projects:
+            allowed_ids = {str(p["id"]) for p in user_projects}
+            for pid in p_ids:
+                if str(pid) not in allowed_ids:
+                    raise HTTPException(403, f"You do not have permission for project {pid}")
 
     # Parse tags
     tag_list = [t.strip().lower() for t in tags.split(",") if t.strip()] if tags else []
@@ -253,13 +254,14 @@ async def update_document(
         raise HTTPException(404, "Document not found")
 
     if req.project_ids is not None:
-        # Validate permissions
+        # Validate permissions against Core API only when Core API returns projects
         from app.gtmr_client import gtmr_client
         user_projects = await gtmr_client.get_projects(token=user.token)
-        allowed_ids = {str(p["id"]) for p in user_projects}
-        for pid in req.project_ids:
-            if str(pid) not in allowed_ids:
-                raise HTTPException(403, f"You do not have permission for project {pid}")
+        if user_projects:
+            allowed_ids = {str(p["id"]) for p in user_projects}
+            for pid in req.project_ids:
+                if str(pid) not in allowed_ids:
+                    raise HTTPException(403, f"You do not have permission for project {pid}")
 
     for field, value in req.model_dump(exclude_unset=True).items():
         setattr(doc, field, value)

@@ -263,7 +263,7 @@ class BedrockAIProvider:
                 latency = int((time.monotonic() - start) * 1000)
                 
                 usage = data.get("usage", {})
-                content = data["choices"][0]["message"].get("content", "")
+                content = data["choices"][0]["message"].get("content") or ""
                 
                 res = ChatResult(
                     text=content,

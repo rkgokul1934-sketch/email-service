@@ -270,43 +270,68 @@ async def create_template(
 
 @router.get("/variables")
 async def get_template_variables(
-    project_id: str = Query(..., description="Campaign (project) ID to fetch field list for"),
+    project_id: Optional[str] = Query(None, description="Campaign (project) ID to fetch field list for"),
     user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Return available {{variable}} names for a campaign.
-    Fetches FieldDefinition list from gtmer-core-api via service token.
-    These are the valid placeholders for use in templates.
+    Fetches FieldDefinition list from gtmer-core-api, or falls back to local lead fields.
     """
-    token = await gtmr_client.get_service_token(str(user.client_id))
-    if not token:
-        raise HTTPException(503, "Could not obtain service token to fetch field definitions")
-
-    try:
-        api_url = await gtmr_client._get_api_url()
-        import httpx
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            resp = await client.get(
-                f"{api_url}/fields/?project_id={project_id}",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception as e:
-        raise HTTPException(502, f"Failed to fetch field definitions: {str(e)}")
-
-    fields = data.get("fields", []) if isinstance(data, dict) else data
-    return {
-        "project_id": project_id,
-        "variables": [
-            {
-                "key": f.get("field_key"),
-                "label": f.get("display_name", f.get("field_key")),
-                "type": f.get("field_type", "text"),
-                "placeholder": f"{{{{{f.get('field_key')}}}}}",
+    token = await gtmr_client.get_service_token(str(user.client_id)) if project_id else None
+    if token and project_id:
+        try:
+            api_url = await gtmr_client._get_api_url()
+            import httpx
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+                resp = await client.get(
+                    f"{api_url}/fields/?project_id={project_id}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            fields = data.get("fields", []) if isinstance(data, dict) else data
+            return {
+                "project_id": project_id,
+                "variables": [
+                    {
+                        "key": f.get("field_key"),
+                        "label": f.get("display_name", f.get("field_key")),
+                        "type": f.get("field_type", "text"),
+                        "placeholder": f"{{{{{f.get('field_key')}}}}}",
+                    }
+                    for f in fields
+                    if f.get("field_key")
+                ],
             }
-            for f in fields
-            if f.get("field_key")
+        except Exception:
+            pass
+
+    # Standalone local variable fallback
+    from app.models.local_lead import LocalLead
+    base_vars = [
+        ("first_name", "First Name", "text"),
+        ("name", "Full Name", "text"),
+        ("email", "Email", "email"),
+        ("company_name", "Company Name", "text"),
+        ("country", "Country", "text"),
+        ("timezone", "Timezone", "text"),
+        ("sender_name", "Sender Name", "text"),
+        ("greeting", "Greeting", "text"),
+    ]
+    seen_keys = {k for k, _, _ in base_vars}
+    q = select(LocalLead).where(LocalLead.client_id == user.client_id).limit(50)
+    for lead in (await db.execute(q)).scalars().all():
+        for ck in (lead.custom_fields or {}).keys():
+            if ck not in seen_keys:
+                seen_keys.add(ck)
+                base_vars.append((ck, ck.replace("_", " ").title(), "text"))
+
+    return {
+        "project_id": project_id or "",
+        "variables": [
+            {"key": k, "label": lbl, "type": typ, "placeholder": f"{{{{{k}}}}}"}
+            for k, lbl, typ in base_vars
         ],
     }
 
@@ -370,6 +395,67 @@ async def delete_template(
     return {"status": "deleted", "id": str(template_id)}
 
 
+async def _resolve_preview_context(
+    db: AsyncSession, client_id: UUID, project_id: str, record_id: str
+) -> tuple[dict, Optional[dict], str]:
+    """Resolve (lead_data, soul, sender_name) from LocalLead first, else gtmer-core-api."""
+    from app.models.local_lead import LocalLead
+    from app.models.sender_identity import SenderIdentity
+
+    local_lead = None
+    try:
+        rid_uuid = UUID(str(record_id))
+        local_lead = (await db.execute(
+            select(LocalLead).where(LocalLead.id == rid_uuid, LocalLead.client_id == client_id).limit(1)
+        )).scalar_one_or_none()
+    except Exception:
+        local_lead = None
+
+    token = await gtmr_client.get_service_token(str(client_id))
+    lead_data: Optional[dict] = None
+    soul: Optional[dict] = None
+    sender_name = ""
+
+    if local_lead:
+        lead_data = {
+            "name": local_lead.name,
+            "email": local_lead.email,
+            "company_name": local_lead.company_name,
+            "country": local_lead.country,
+            "timezone": local_lead.timezone,
+            **(local_lead.custom_fields or {}),
+        }
+    elif token:
+        record_data = await gtmr_client.get_record(project_id, record_id, token)
+        if record_data:
+            if isinstance(record_data, dict) and "record" in record_data:
+                record_data = record_data["record"]
+            lead_data = record_data.get("data", record_data)
+
+    if token:
+        try:
+            soul = await gtmr_client.get_soul(project_id, token)
+        except Exception:
+            soul = None
+        try:
+            sender_name = await gtmr_client.get_sender_name(token)
+        except Exception:
+            sender_name = ""
+
+    if not soul and local_lead:
+        soul = {"company_name": "GTMR", "project_name": "Standalone Outreach"}
+
+    if not sender_name:
+        snd = (await db.execute(
+            select(SenderIdentity)
+            .where(SenderIdentity.client_id == client_id, SenderIdentity.is_active == True)
+            .limit(1)
+        )).scalar_one_or_none()
+        sender_name = (snd.display_name or snd.email.split("@")[0]) if snd else "Alex"
+
+    return lead_data or {}, soul, sender_name
+
+
 @router.post("/{template_id}/preview")
 @auto_bill_ai_tokens("email_ai")
 async def preview_template(
@@ -378,31 +464,15 @@ async def preview_template(
     user: ServiceUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    Render a template with a real record's data — substitutes {{variable}} placeholders.
-    Fetches record data from gtmer-core-api via service token.
-    """
+    """Render a template with lead data from LocalLead or gtmer-core-api."""
     t = await _get_template(db, template_id, user.client_id)
+    data_fields, _, sender_name = await _resolve_preview_context(
+        db, user.client_id, req.project_id, req.record_id
+    )
+    if not data_fields:
+        raise HTTPException(404, "Record not found in local leads or gtmer-core-api")
 
-    token = await gtmr_client.get_service_token(str(user.client_id))
-    if not token:
-        raise HTTPException(503, "Could not obtain service token to fetch record data")
-
-    record_data = await gtmr_client.get_record(req.project_id, req.record_id, token)
-    if not record_data:
-        raise HTTPException(404, "Record not found or could not be fetched")
-
-    # Flatten: record_data may be {"record": {...}} or direct dict
-    if isinstance(record_data, dict) and "record" in record_data:
-        record_data = record_data["record"]
-    data_fields = record_data.get("data", record_data)
-
-    # Fetch sender name so sender variables resolve correctly
-    sender_name = await gtmr_client.get_sender_name(token)
-
-    # Build full substitution context (lead + sender + computed variables)
     subst_ctx = _build_substitution_context(data_fields, sender_name=sender_name)
-
     rendered_subject, rendered_body, unresolved = _render_template(t.subject, t.body, subst_ctx)
 
     return {
@@ -433,31 +503,26 @@ async def _generate_preview_result(
     Returns the result dict on success, raises Exception on failure.
     """
     from app.core.ai_provider import bedrock_ai
+    from app.database import AsyncSessionFactory
 
-    token = await gtmr_client.get_service_token(str(client_id))
-    if not token:
-        raise Exception("Authentication failed. Please log out and log back in, then try again.")
+    async with AsyncSessionFactory() as db:
+        lead_data, soul, sender_name = await _resolve_preview_context(
+            db, client_id, req.project_id, req.record_id
+        )
 
-    # 1. Fetch record
-    record_data = await gtmr_client.get_record(req.project_id, req.record_id, token)
-    if not record_data:
-        raise Exception("The selected record could not be found. It may have been deleted.")
-    if isinstance(record_data, dict) and "record" in record_data:
-        record_data = record_data["record"]
-    lead_data = record_data.get("data", record_data)
-
-    # 2. Fetch soul
-    soul = await gtmr_client.get_soul(req.project_id, token)
+    if not lead_data:
+        raise Exception("The selected record could not be found in local leads or gtmer-core-api.")
     if not soul:
-        raise Exception("No campaign soul found. Please go to Campaign Settings and generate a soul first.")
+        soul = {"company_name": "GTMR", "project_name": "Standalone Outreach"}
 
-    # 3. Website content (best-effort)
+    # 3. Website content (best-effort when token is available)
     website_content = ""
     fc = lead_data.get("_firecrawl", {})
     website_id = fc.get("firecrawl_website_id") if isinstance(fc, dict) else None
     if website_id:
         try:
-            pages = await gtmr_client.get_website_pages(website_id, token)
+            token = await gtmr_client.get_service_token(str(client_id))
+            pages = await gtmr_client.get_website_pages(website_id, token) if token else []
             if pages:
                 page_tasks = [gtmr_client.get_page_content(p.get("id"), token) for p in pages[:4]]
                 page_results = await asyncio.gather(*page_tasks)
@@ -471,11 +536,7 @@ async def _generate_preview_result(
         except Exception:
             pass  # non-fatal
 
-    # 4. Lead summary
     lead_summary = lead_data.get("_soul_summary")
-
-    # 5. Sender name
-    sender_name = await gtmr_client.get_sender_name(token)
 
     # 6. Build full substitution context (lead + sender + computed variables)
     #    Keeps {[ai:...]} tokens intact — only {{var}} tokens are resolved here.

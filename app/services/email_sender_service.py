@@ -1622,6 +1622,7 @@ class EmailSenderService:
                     tracking_config.get("rewrite_links", True)
                 )
 
+                is_standalone = bool(isinstance(draft.context_snapshot, dict) and draft.context_snapshot.get("standalone"))
                 # Phase 5: Tracking domain alignment check
                 if inject_pixel or rewrite_links:
                     s_dom = getattr(sender, "domain", None) or (
@@ -1630,7 +1631,7 @@ class EmailSenderService:
                     cfg_tracking_base = (
                         getattr(sender, "tracking_domain", None)
                         or tracking_config.get("tracking_domain")
-                        or settings.GTMR_API_URL.rstrip("/")
+                        or (settings.BASE_URL.rstrip("/") if is_standalone else settings.GTMR_API_URL.rstrip("/"))
                     )
                     if s_dom and not cls._is_tracking_domain_aligned(s_dom, cfg_tracking_base):
                         logger.warning(
@@ -1647,19 +1648,20 @@ class EmailSenderService:
                 tracking_pixel_base_url = None  # base URL used for pixel
                 if inject_pixel or rewrite_links:
                     tracking_result = None
-                    try:
-                        token = await gtmr_client.get_service_token(str(job.client_id))
-                        tracking_result = await analytics_client.prepare_email(
-                            html_body=html_body,
-                            token=token or "",
-                            record_id=str(job.record_id),
-                            project_id=str(draft.project_id),
-                            email_send_job_id=str(job.id),
-                            tracking_id=str(getattr(job, "tracking_id", None) or job.id),
-                            subject=draft.subject,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Analytics injection failed (non-fatal): {e}")
+                    if not is_standalone:
+                        try:
+                            token = await gtmr_client.get_service_token(str(job.client_id))
+                            tracking_result = await analytics_client.prepare_email(
+                                html_body=html_body,
+                                token=token or "",
+                                record_id=str(job.record_id),
+                                project_id=str(draft.project_id),
+                                email_send_job_id=str(job.id),
+                                tracking_id=str(getattr(job, "tracking_id", None) or job.id),
+                                subject=draft.subject,
+                            )
+                        except Exception as e:
+                            logger.warning(f"Analytics injection failed (non-fatal): {e}")
 
                     if tracking_result and tracking_result.get("modified_html"):
                         html_body = tracking_result["modified_html"]
@@ -1676,26 +1678,37 @@ class EmailSenderService:
                             import urllib.parse
 
                             tracking_id = str(job.tracking_id) if hasattr(job, "tracking_id") and job.tracking_id else str(job.id)
-                            tracking_base = (
-                                getattr(sender, "tracking_domain", None)
-                                or tracking_config.get("tracking_domain")
-                                or settings.GTMR_API_URL.rstrip("/")
-                            )
-                            base_no_api = tracking_base.replace("/api/v1", "").rstrip("/")
-                            tracking_pixel_base_url = f"{base_no_api}/api/v1"
+                            if is_standalone:
+                                tracking_base = (
+                                    getattr(sender, "tracking_domain", None)
+                                    or tracking_config.get("tracking_domain")
+                                    or settings.BASE_URL
+                                ).rstrip("/")
+                                track_prefix = f"{tracking_base}/api/v1/email-service/t"
+                                tracking_pixel_base_url = f"{tracking_base}/api/v1/email-service"
+                            else:
+                                tracking_base = (
+                                    getattr(sender, "tracking_domain", None)
+                                    or tracking_config.get("tracking_domain")
+                                    or settings.GTMR_API_URL.rstrip("/")
+                                )
+                                base_no_api = tracking_base.replace("/api/v1", "").rstrip("/")
+                                track_prefix = f"{base_no_api}/api/v1/t"
+                                tracking_pixel_base_url = f"{base_no_api}/api/v1"
                             tracking_pixel_id = tracking_id
 
-                            # Register tracking identity map asynchronously with analytics service
-                            try:
-                                asyncio.create_task(
-                                    analytics_client.register_identity_map(
-                                        tracking_id=tracking_id,
-                                        project_id=str(job.project_id),
-                                        client_id=str(job.client_id)
+                            # Register tracking identity map asynchronously with analytics service (skip standalone)
+                            if not is_standalone:
+                                try:
+                                    asyncio.create_task(
+                                        analytics_client.register_identity_map(
+                                            tracking_id=tracking_id,
+                                            project_id=str(job.project_id),
+                                            client_id=str(job.client_id)
+                                        )
                                     )
-                                )
-                            except Exception as reg_err:
-                                logger.warning(f"Could not dispatch register_identity_map: {reg_err}")
+                                except Exception as reg_err:
+                                    logger.warning(f"Could not dispatch register_identity_map: {reg_err}")
 
                             if rewrite_links:
                                 rewritten_count = 0
@@ -1734,12 +1747,12 @@ class EmailSenderService:
                                         except Exception:
                                             return match.group(0)
 
-                                    if f"{base_no_api}/api/v1/t/" in target_url:
+                                    if f"{track_prefix}/" in target_url:
                                         return match.group(0)
 
                                     link_hash = hashlib.md5(target_url.encode()).hexdigest()[:8]
                                     encoded_url = urllib.parse.quote(target_url, safe="")
-                                    tracked_url = f"{base_no_api}/api/v1/t/c/{tracking_id}/{link_hash}?url={encoded_url}"
+                                    tracked_url = f"{track_prefix}/c/{tracking_id}/{link_hash}?url={encoded_url}"
                                     rewritten_count += 1
                                     return f'href="{tracked_url}"'
 
@@ -1755,7 +1768,7 @@ class EmailSenderService:
                                     flags=re.IGNORECASE
                                 )
                                 pixel_tag = (
-                                    f'<img src="{base_no_api}/api/v1/t/o/{tracking_id}.png" '
+                                    f'<img src="{track_prefix}/o/{tracking_id}.png" '
                                     f'width="1" height="1" style="display:none;" alt="" />'
                                 )
                                 if "</body>" in html_body:

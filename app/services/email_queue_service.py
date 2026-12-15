@@ -177,9 +177,28 @@ class EmailQueueService:
         try:
             projects = await gtmr_client.get_projects(token)
             if not projects:
-                logger.warning("Email scan: no projects found")
+                # Standalone fallback: scan LocalLead rows
+                from app.models.local_lead import LocalLead
+                async with AsyncSessionFactory() as local_db:
+                    leads = (await local_db.execute(
+                        select(LocalLead).order_by(LocalLead.created_at.desc()).limit(200)
+                    )).scalars().all()
+                    for ld in leads:
+                        has_draft = (await local_db.execute(
+                            select(EmailDraft.id).where(EmailDraft.record_id == ld.id).limit(1)
+                        )).scalar_one_or_none()
+                        if has_draft:
+                            continue
+                        rid = str(ld.id)
+                        if await r.sismember(PROCESSING_KEY, rid):
+                            continue
+                        queue_items = await r.zrange(QUEUE_KEY, 0, -1)
+                        if any(rid in item for item in queue_items):
+                            continue
+                        await cls.enqueue(rid, str(ld.project_id), str(ld.client_id), "cold_outreach", 1)
+                        enqueued += 1
                 await r.hset(STATS_KEY, "last_scan", datetime.now(timezone.utc).isoformat())
-                return 0
+                return enqueued
 
             for project in projects:
                 project_id = project.get("id", "")
@@ -406,11 +425,17 @@ class EmailQueueService:
         logger.info(f"Email queue: generating {email_type} for record={record_id[:8]}")
 
         try:
-            # Get a service token for GTMR API calls
+            # Get a service token for GTMR API calls (or allow standalone LocalLead)
             token = await gtmr_client.get_service_token(client_id)
             if not token:
-                await cls.complete(record_id, False, "Failed to get service token for GTMR API")
-                return True
+                from app.models.local_lead import LocalLead
+                async with AsyncSessionFactory() as chk_db:
+                    has_local = (await chk_db.execute(
+                        select(LocalLead.id).where(LocalLead.id == uuid.UUID(record_id)).limit(1)
+                    )).scalar_one_or_none()
+                if not has_local:
+                    await cls.complete(record_id, False, "Failed to get service token for GTMR API")
+                    return True
 
             async with AsyncSessionFactory() as db:
                 # Double-check: skip if unsent email already exists
@@ -711,7 +736,27 @@ class EmailQueueService:
         """
         from app.database import IS_SQLITE
         if IS_SQLITE:
-            return []
+            async with AsyncSessionFactory() as db:
+                rows = (await db.execute(
+                    select(EmailDraft)
+                    .where(EmailDraft.status.in_(["draft", "rejected"]))
+                    .order_by(EmailDraft.created_at.asc())
+                    .limit(100)
+                )).scalars().all()
+                matched = []
+                for d in rows:
+                    meta = d.ai_metadata if isinstance(d.ai_metadata, dict) else {}
+                    if not meta or int(meta.get("auto_regen_count") or 0) >= 2:
+                        continue
+                    if d.status == "draft" and float(meta.get("confidence_score") or 0) < settings.EMAIL_REGEN_LOW_SCORE_THRESHOLD:
+                        matched.append(str(d.id))
+                    elif d.status == "rejected":
+                        reason = str(meta.get("auto_approve_failed_reason") or "")
+                        if reason.startswith("Confidence") or "placeholder" in reason or "Signature" in reason:
+                            matched.append(str(d.id))
+                    if len(matched) >= settings.EMAIL_REGEN_BATCH_SIZE:
+                        break
+                return matched
         from sqlalchemy import text
         async with AsyncSessionFactory() as db:
             result = await db.execute(
@@ -888,7 +933,26 @@ class EmailQueueService:
         """
         from app.database import IS_SQLITE
         if IS_SQLITE:
-            return 0
+            cutoff = datetime.now(timezone.utc) - timedelta(days=stale_after_days)
+            rejected = 0
+            try:
+                async with AsyncSessionFactory() as db:
+                    rows = (await db.execute(
+                        select(EmailDraft).where(EmailDraft.status == "draft", EmailDraft.created_at < cutoff)
+                    )).scalars().all()
+                    for d in rows:
+                        meta = dict(d.ai_metadata) if isinstance(d.ai_metadata, dict) else {}
+                        if meta.get("auto_approve_deferred_reason") is not None:
+                            continue
+                        d.status = "rejected"
+                        meta["auto_reject_reason"] = "Stale draft — not approved within 7 days"
+                        d.ai_metadata = meta
+                        rejected += 1
+                    if rejected > 0:
+                        await db.commit()
+            except Exception as e:
+                logger.error(f"Auto-reject stale drafts error: {e}")
+            return rejected
         from sqlalchemy import text
         cutoff = datetime.now(timezone.utc) - timedelta(days=stale_after_days)
         rejected = 0
@@ -940,7 +1004,26 @@ class EmailQueueService:
         """
         from app.database import IS_SQLITE
         if IS_SQLITE:
-            return 0
+            approved_count = 0
+            try:
+                async with AsyncSessionFactory() as db:
+                    rows = (await db.execute(
+                        select(EmailDraft).where(EmailDraft.status == "draft").order_by(EmailDraft.created_at.asc()).limit(200)
+                    )).scalars().all()
+                    for draft in rows:
+                        meta = draft.ai_metadata if isinstance(draft.ai_metadata, dict) else {}
+                        if not meta.get("auto_approve_deferred_reason"):
+                            continue
+                        if approved_count >= batch_limit:
+                            break
+                        if await cls._try_auto_approve(
+                            db, draft, str(draft.client_id), str(draft.project_id) if draft.project_id else None, allow_regen=True
+                        ):
+                            approved_count += 1
+                    await db.commit()
+            except Exception as e:
+                logger.error(f"Sweep deferred drafts error: {e}")
+            return approved_count
         import uuid
         from sqlalchemy import text
         approved_count = 0

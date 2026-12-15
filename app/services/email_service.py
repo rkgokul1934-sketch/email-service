@@ -88,6 +88,7 @@ class EmailService:
         """Main method — gathers all inputs via GTMR API, calls AI, stores draft."""
 
         # 1. Fetch record and soul concurrently from GTMR (with standalone LocalLead fallback)
+        used_local_lead = False
         record_data, soul = await asyncio.gather(
             gtmr_client.get_record(str(project_id), str(record_id), token),
             gtmr_client.get_soul(str(project_id), token)
@@ -98,6 +99,7 @@ class EmailService:
                 select(LocalLead).where(LocalLead.id == record_id, LocalLead.client_id == client_id).limit(1)
             )).scalar_one_or_none()
             if local_lead:
+                used_local_lead = True
                 record_data = {
                     "data": {
                         "name": local_lead.name,
@@ -418,6 +420,9 @@ class EmailService:
                 "activity_notes_count": len(activity_notes),
                 "pipeline_stage": str(pipeline_stage),
                 "tracking_id": str(draft_tracking_id),
+                "standalone": used_local_lead,
+                "recipient_email": lead_data.get("email", ""),
+                "recipient_name": lead_data.get("name", ""),
             },
             ai_metadata={
                 "personalization_notes": email_data.get("personalization_notes", ""),
@@ -778,16 +783,7 @@ class EmailService:
                     jobs_map[j.email_draft_id] = j
 
         record_ids = list({str(d.record_id) for d in drafts})
-        record_names = {}
-        record_emails = {}
-        if record_ids and token:
-            try:
-                bulk_data = await gtmr_client.get_bulk_records(record_ids, token)
-                for r in bulk_data:
-                    record_names[str(r["id"])] = r.get("name", "Unknown")
-                    record_emails[str(r["id"])] = r.get("email", "")
-            except Exception as exc:
-                logger.warning(f"Failed to fetch bulk record names: {exc}")
+        record_names, record_emails = await EmailService._resolve_record_contacts(db, drafts, record_ids, token)
 
         results = []
         for d in drafts:
@@ -922,13 +918,7 @@ class EmailService:
                         tracking_map[k]["unsubscribes"] = row.cnt
 
         record_ids = list({str(d.record_id) for d in drafts})
-        record_names = {}
-        record_emails = {}
-        if record_ids:
-            bulk_data = await gtmr_client.get_bulk_records(record_ids, token)
-            for r in bulk_data:
-                record_names[str(r["id"])] = r.get("name", "Unknown")
-                record_emails[str(r["id"])] = r.get("email", "")
+        record_names, record_emails = await EmailService._resolve_record_contacts(db, drafts, record_ids, token)
 
         # Collect senders for drafts and jobs to expose outbound email & domain
         all_sender_ids = list({d.sender_id for d in drafts if getattr(d, 'sender_id', None)} | {j.sender_id for j in jobs_map.values() if j.sender_id})
@@ -1057,6 +1047,51 @@ class EmailService:
                 "bounce_rate": min(100.0, round(total_bounces / rate_denom * 100, 1)) if rate_denom > 0 else 0.0,
             }
         }
+
+    @staticmethod
+    async def _resolve_record_contacts(
+        db: AsyncSession, drafts: list, record_ids: List[str], token: Optional[str]
+    ) -> tuple[Dict[str, str], Dict[str, str]]:
+        """Resolve lead display names & emails from LocalLead, draft snapshots, and Core API fallback."""
+        record_names: Dict[str, str] = {}
+        record_emails: Dict[str, str] = {}
+        if not record_ids:
+            return record_names, record_emails
+
+        from app.models.local_lead import LocalLead
+        uuid_ids = []
+        for rid in record_ids:
+            try:
+                uuid_ids.append(uuid.UUID(str(rid)))
+            except Exception:
+                pass
+        if uuid_ids:
+            local_leads = (await db.execute(
+                select(LocalLead).where(LocalLead.id.in_(uuid_ids))
+            )).scalars().all()
+            for ld in local_leads:
+                record_names[str(ld.id)] = ld.name or ld.email
+                record_emails[str(ld.id)] = ld.email
+
+        for d in drafts:
+            rid_str = str(d.record_id)
+            snap = d.context_snapshot if isinstance(d.context_snapshot, dict) else {}
+            if rid_str not in record_emails and snap.get("recipient_email"):
+                record_emails[rid_str] = snap["recipient_email"]
+            if rid_str not in record_names and (snap.get("recipient_name") or snap.get("recipient_email")):
+                record_names[rid_str] = snap.get("recipient_name") or snap.get("recipient_email")
+
+        missing_ids = [rid for rid in record_ids if rid not in record_emails]
+        if missing_ids and token:
+            try:
+                bulk_data = await gtmr_client.get_bulk_records(missing_ids, token)
+                for r in bulk_data:
+                    record_names[str(r["id"])] = r.get("name", "Unknown")
+                    record_emails[str(r["id"])] = r.get("email", "")
+            except Exception as exc:
+                logger.debug(f"Bulk Core-API lead lookup skipped/failed: {exc}")
+
+        return record_names, record_emails
 
     @staticmethod
     async def get_email(db: AsyncSession, email_id: UUID, client_id: UUID) -> Optional[EmailDraft]:
