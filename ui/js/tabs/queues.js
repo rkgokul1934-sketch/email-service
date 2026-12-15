@@ -169,15 +169,66 @@ export async function renderQueues(container) {
 
   document.getElementById("gq-log").onclick = async () => {
     const res = await apiFetch("/api/queue/log?limit=50");
-    openModal("Generation Queue Log", `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`);
+    const entries = res.entries || [];
+    openModal(
+      "Generation Queue Log",
+      entries.length
+        ? `<div class="table-wrap"><table>
+            <thead><tr><th>Time</th><th>Record ID</th><th>Outcome</th><th>Detail</th></tr></thead>
+            <tbody>${entries
+              .map(
+                (e) => `<tr>
+                  <td><span class="stat-sub">${fmtDate(e.timestamp)}</span></td>
+                  <td><span class="stat-sub">${esc(String(e.record_id || "").slice(0, 8))}…</span></td>
+                  <td>${e.success === true ? statusBadge("completed") : e.success === false ? statusBadge("failed") : statusBadge("paused")}</td>
+                  <td>${esc(e.detail || "—")}</td>
+                </tr>`
+              )
+              .join("")}</tbody></table></div>`
+        : `<div class="empty-state">No generation queue log entries yet.</div>`
+    );
   };
   document.getElementById("sq-log").onclick = async () => {
     const res = await apiFetch(`/api/send-queue/log${qs({ limit: 50, project_id: state.projectId })}`);
-    openModal("Send Queue Log", `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`);
+    const entries = res.log || res.entries || [];
+    openModal(
+      "Send Queue Log",
+      entries.length
+        ? `<div class="table-wrap"><table>
+            <thead><tr><th>Time</th><th>Recipient / Sender</th><th>Outcome</th><th>Detail</th></tr></thead>
+            <tbody>${entries
+              .map(
+                (e) => `<tr>
+                  <td><span class="stat-sub">${fmtDate(e.timestamp)}</span></td>
+                  <td><strong>${esc(e.recipient_email || e.job_id || "—")}</strong>${e.sender_email ? `<div class="stat-sub">via ${esc(e.sender_email)}</div>` : ""}</td>
+                  <td>${e.success ? statusBadge("sent") : statusBadge("failed")}</td>
+                  <td>${esc(e.detail || "—")}</td>
+                </tr>`
+              )
+              .join("")}</tbody></table></div>`
+        : `<div class="empty-state">No send queue log entries yet.</div>`
+    );
   };
   document.getElementById("sq-circuit").onclick = async () => {
     const res = await apiFetch(`/api/send-queue/senders/health${qs({ project_id: state.projectId })}`);
-    openModal("Sender Circuit-Breaker Health", `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`);
+    const senders = res.senders || [];
+    openModal(
+      "Sender Circuit-Breaker Health",
+      senders.length
+        ? `<div class="table-wrap"><table>
+            <thead><tr><th>Sender</th><th>Circuit Breaker</th><th>SMTP Status</th><th>Health Score</th></tr></thead>
+            <tbody>${senders
+              .map(
+                (s) => `<tr>
+                  <td><strong>${esc(s.email)}</strong></td>
+                  <td>${statusBadge(s.state)} <span class="stat-sub">${s.state === "closed" ? "Healthy" : s.state === "open" ? "Tripped" : "Recovering"}</span></td>
+                  <td>${statusBadge(s.smtp_status)}</td>
+                  <td>${s.health_score ?? 100}%</td>
+                </tr>`
+              )
+              .join("")}</tbody></table></div>`
+        : `<div class="empty-state">No active senders found.</div>`
+    );
   };
   document.getElementById("aq-sweep").onclick = async () => {
     try {

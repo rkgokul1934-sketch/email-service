@@ -1,4 +1,5 @@
 import { apiFetch, apiPrefix, state, qs, toast, esc, statusBadge, openModal, closeModal } from "../api.js";
+import { renderMeter } from "../renderers.js";
 
 export async function renderDocuments(container) {
   container.innerHTML = `
@@ -40,7 +41,10 @@ export async function renderDocuments(container) {
         <form id="doc-ai-form" class="form-grid">
           <div class="form-group" style="grid-column:1 / -1"><label>Email Subject</label><input id="da-subj" value="Scaling healthcare operations" /></div>
           <div class="form-group" style="grid-column:1 / -1"><label>Email Body</label><textarea id="da-body" rows="3">Hi Sarah, we help healthcare enterprises streamline patient workflows.</textarea></div>
-          <div class="form-group" style="grid-column:1 / -1"><label>Recipient Data (JSON)</label><textarea id="da-recip" class="mono" rows="3">{"industry": "healthcare", "company_size": "enterprise"}</textarea></div>
+          <div class="form-group"><label>Recipient Industry</label><input id="da-ind" value="healthcare" placeholder="e.g. healthcare, saas, fintech" /></div>
+          <div class="form-group"><label>Company Size</label><input id="da-size" value="enterprise" placeholder="e.g. startup, mid-market, enterprise" /></div>
+          <div class="form-group"><label>Recipient Role / Title</label><input id="da-role" placeholder="e.g. VP Operations, CTO" /></div>
+          <div class="form-group"><label>Region / Country (Optional)</label><input id="da-region" placeholder="e.g. USA, UK, India" /></div>
           <div class="form-group"><label>Max Attachments</label><input id="da-max" type="number" value="2" min="1" max="5" /></div>
           <div class="actions-row" style="align-self:end">
             <button type="submit" class="btn btn-primary btn-sm">🤖 Run Selection</button>
@@ -191,8 +195,19 @@ export async function renderDocuments(container) {
 
   document.getElementById("doc-ai-form").onsubmit = async (ev) => {
     ev.preventDefault();
+    const out = document.getElementById("da-out");
+    out.innerHTML = `<div class="empty-state">Evaluating document relevance…</div>`;
     try {
-      const recipient_data = JSON.parse(document.getElementById("da-recip").value || "{}");
+      const recipient_data = {};
+      const ind = document.getElementById("da-ind").value.trim();
+      const size = document.getElementById("da-size").value.trim();
+      const role = document.getElementById("da-role").value.trim();
+      const region = document.getElementById("da-region").value.trim();
+      if (ind) recipient_data.industry = ind;
+      if (size) recipient_data.company_size = size;
+      if (role) recipient_data.role = role;
+      if (region) recipient_data.country = region;
+
       const res = await apiFetch("/api/documents/ai-select", {
         method: "POST",
         body: {
@@ -202,8 +217,48 @@ export async function renderDocuments(container) {
           max_attachments: Number(document.getElementById("da-max").value) || 2,
         },
       });
-      document.getElementById("da-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
-    } catch (e) { toast(e.message, "error"); }
+      const selected = res.selected || [];
+      const skipped = res.skipped || [];
+      out.innerHTML = `
+        <div class="result-panel">
+          <div class="result-header">
+            <strong>AI Attachment Match Results</strong>
+            <span class="badge ${selected.length ? "badge-green" : "badge-yellow"}">${selected.length} Selected • ${skipped.length} Skipped</span>
+          </div>
+          ${res.reason && !selected.length ? `<div class="callout">${esc(res.reason)}</div>` : ""}
+          ${
+            selected.length
+              ? selected
+                  .map((s) => {
+                    const pct = Math.round((Number(s.confidence ?? 0) <= 1 ? Number(s.confidence ?? 0) * 100 : Number(s.confidence ?? 0)));
+                    return `
+                      <div class="kv-item">
+                        <div class="result-header">
+                          <div><strong>📎 ${esc(s.name || s.filename || "Document")}</strong> <span class="stat-sub">${esc(s.filename || "")}</span></div>
+                          <span class="badge badge-green">Confidence: ${pct}%</span>
+                        </div>
+                        <div style="margin:6px 0">${renderMeter(pct, 100, "var(--success)")}</div>
+                        <div class="stat-sub">${esc(s.reason || "Matched email context")}</div>
+                      </div>
+                    `;
+                  })
+                  .join("")
+              : `<div class="stat-sub">No attachments met the relevance threshold for this email.</div>`
+          }
+          ${
+            skipped.length
+              ? `<div><div class="kv-label" style="margin-bottom:4px">Skipped Documents</div><div class="table-wrap"><table>
+                  <thead><tr><th>Document</th><th>Reason</th></tr></thead>
+                  <tbody>${skipped.map((sk) => `<tr><td>${esc(sk.name || sk.id || "—")}</td><td><span class="stat-sub">${esc(sk.reason || "Low relevance")}</span></td></tr>`).join("")}</tbody>
+                </table></div></div>`
+              : ""
+          }
+        </div>
+      `;
+    } catch (e) {
+      out.innerHTML = "";
+      toast(e.message, "error");
+    }
   };
 
   document.getElementById("doc-reload-btn").onclick = loadDocs;

@@ -1,4 +1,5 @@
-import { apiFetch, state, qs, toast, esc } from "../api.js";
+import { apiFetch, state, qs, toast, esc, statusBadge } from "../api.js";
+import { renderKvGrid } from "../renderers.js";
 
 export async function renderTracking(container) {
   container.innerHTML = `
@@ -101,7 +102,18 @@ export async function renderTracking(container) {
     if (!tid) return toast("Enter a tracking ID", "warning");
     try {
       const res = await apiFetch(`/t/u/${encodeURIComponent(tid)}`, { rawRoot: true, auth: false, method: "POST" });
-      document.getElementById("trk-sim-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      document.getElementById("trk-sim-out").innerHTML = `
+        <div class="result-panel">
+          <div class="result-header">
+            <strong>1-Click Unsubscribe Result</strong>
+            ${statusBadge(res.success ? "active" : "failed")}
+          </div>
+          ${renderKvGrid([
+            ["Status", res.status || (res.success ? "unsubscribed" : "not_found")],
+            ["Recipient Email", res.email || "—"],
+          ])}
+        </div>
+      `;
       toast(res.success ? "Unsubscribed & suppressed" : "Tracking ID not found", res.success ? "success" : "warning");
     } catch (e) { toast(e.message, "error"); }
   };
@@ -125,7 +137,18 @@ export async function renderTracking(container) {
           link_url: document.getElementById("te-url").value.trim() || null,
         },
       });
-      document.getElementById("te-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      document.getElementById("te-out").innerHTML = `
+        <div class="result-panel">
+          <div class="result-header">
+            <strong>Tracking Event Result</strong>
+            <span class="badge ${res.success ? "badge-green" : "badge-yellow"}">${res.success ? "RECORDED" : "IGNORED"}</span>
+          </div>
+          ${renderKvGrid([
+            ["Event ID", res.event_id || "—"],
+            ["Outcome", res.success ? "Stored in analytics event log" : res.message || "Deduplicated or send job not found"],
+          ])}
+        </div>
+      `;
       toast(res.success ? "Event recorded" : res.message, res.success ? "success" : "warning");
     } catch (e) { toast(e.message, "error"); }
   };
@@ -146,7 +169,18 @@ export async function renderTracking(container) {
           ip: document.getElementById("tl-ip").value.trim(),
         },
       });
-      document.getElementById("tl-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      document.getElementById("tl-out").innerHTML = `
+        <div class="result-panel">
+          <div class="result-header">
+            <strong>Visitor Location Result</strong>
+            <span class="badge ${res.success ? "badge-green" : "badge-red"}">${res.success ? "SAVED" : "FAILED"}</span>
+          </div>
+          ${renderKvGrid([
+            ["Location", [document.getElementById("tl-city").value.trim(), document.getElementById("tl-region").value.trim(), document.getElementById("tl-country").value.trim()].filter(Boolean).join(", ") || "—"],
+            ["Status", res.success ? "Attached to send job metadata" : res.message || res.error || "Send job not found"],
+          ])}
+        </div>
+      `;
       toast(res.success ? "Location saved" : res.message || res.error, res.success ? "success" : "warning");
     } catch (e) { toast(e.message, "error"); }
   };

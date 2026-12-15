@@ -1,4 +1,5 @@
 import { apiFetch, state, qs, toast, esc, statusBadge, openModal, closeModal } from "../api.js";
+import { renderEmailPreviewCard } from "../renderers.js";
 
 export async function renderTemplates(container) {
   container.innerHTML = `
@@ -213,7 +214,17 @@ Best,
           method: "POST",
           body: { project_id: wrap.querySelector("#pv-pid").value.trim(), record_id: wrap.querySelector("#pv-rid").value.trim() },
         });
-        wrap.querySelector("#pv-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+        const missing = res.missing_variables || [];
+        wrap.querySelector("#pv-out").innerHTML =
+          renderEmailPreviewCard({
+            title: "Static Variable Preview",
+            subject: res.rendered_subject || res.subject,
+            body: res.rendered_body || res.body,
+            extraBadges: [{ text: missing.length ? `${missing.length} unfilled var(s)` : "All vars filled", cls: missing.length ? "badge-yellow" : "badge-green" }],
+          }) +
+          (missing.length
+            ? `<div class="callout callout-warning" style="margin-top:8px"><strong>Missing Variables:</strong> ${missing.map((v) => `<code>{{${esc(v)}}}</code>`).join(", ")}</div>`
+            : "");
       } catch (e) { toast(e.message, "error"); }
     };
 
@@ -225,17 +236,34 @@ Best,
           method: "POST",
           body: { project_id: wrap.querySelector("#pv-pid").value.trim(), record_id: wrap.querySelector("#pv-rid").value.trim() },
         });
+        const renderAiResult = (payload) => {
+          if (payload?.status === "failed" || payload?.error) {
+            out.innerHTML = `<div class="callout callout-danger"><strong>Preview Failed:</strong> ${esc(payload.error || "Unknown error")}</div>`;
+            return;
+          }
+          const r = payload?.result || payload;
+          out.innerHTML = renderEmailPreviewCard({
+            title: "AI Generated Preview",
+            status: payload?.status || "completed",
+            subject: r.rendered_subject || r.subject,
+            body: r.rendered_body || r.body,
+            tone: r.tone_used || r.tone,
+            confidenceScore: r.confidence_score,
+            notes: r.personalization_notes,
+          });
+        };
+
         if (res.strategy === "async" && res.job_id) {
           for (let i = 0; i < 20; i++) {
             await new Promise((r) => setTimeout(r, 1500));
             const job = await apiFetch(`/api/templates/preview-job/${res.job_id}`);
             if (job.status !== "processing") {
-              out.innerHTML = `<pre class="json-box">${esc(JSON.stringify(job, null, 2))}</pre>`;
+              renderAiResult(job);
               return;
             }
           }
         }
-        out.innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+        renderAiResult(res);
       } catch (e) {
         out.innerHTML = "";
         toast(e.message, "error");
@@ -267,7 +295,29 @@ Best,
   document.getElementById("tpl-vars-btn").onclick = async () => {
     try {
       const res = await apiFetch(`/api/templates/variables${qs({ project_id: state.projectId || undefined })}`);
-      openModal("Campaign Template Variables", `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`);
+      const vars = res.variables || [];
+      const wrap = document.createElement("div");
+      wrap.innerHTML = vars.length
+        ? `<p class="stat-sub" style="margin:0 0 10px">Click any variable placeholder below to copy it for use in template Subjects or Bodies (${res.project_id ? `Campaign ${esc(String(res.project_id).slice(0, 8))}` : "Local / Org-wide"}).</p>
+           <div class="table-wrap"><table>
+             <thead><tr><th>Variable Label</th><th>Placeholder (Click to Copy)</th><th>Type</th></tr></thead>
+             <tbody>${vars
+               .map(
+                 (v) => `<tr>
+                   <td><strong>${esc(v.label || v.key)}</strong></td>
+                   <td><button type="button" class="chip-btn" data-copy="${esc(v.placeholder || `{{${v.key}}}`)}"><code>${esc(v.placeholder || `{{${v.key}}}`)}</code></button></td>
+                   <td><span class="badge">${esc(v.type || "text")}</span></td>
+                 </tr>`
+               )
+               .join("")}</tbody></table></div>`
+        : `<div class="empty-state">No variables discovered yet.</div>`;
+      wrap.querySelectorAll("button[data-copy]").forEach((btn) => {
+        btn.onclick = () => {
+          navigator.clipboard?.writeText(btn.dataset.copy);
+          toast(`Copied ${btn.dataset.copy}`, "success");
+        };
+      });
+      openModal("Campaign Template Variables", wrap);
     } catch (e) { toast(e.message, "error"); }
   };
 

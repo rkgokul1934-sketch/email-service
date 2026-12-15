@@ -1,4 +1,5 @@
 import { apiFetch, state, qs, toast, esc, statusBadge, fmtDate, openModal, closeModal } from "../api.js";
+import { renderSpamCheckCard, renderVerificationCard, renderEmailPreviewCard, renderDraftMetadataCard } from "../renderers.js";
 
 export async function renderEmails(container) {
   container.innerHTML = `
@@ -268,8 +269,8 @@ export async function renderEmails(container) {
       </div>
       <div id="md-spam-out" style="margin-bottom:12px"></div>
       <div class="form-group">
-        <label>AI Metadata &amp; Context Snapshot</label>
-        <pre class="json-box">${esc(JSON.stringify({ ai_metadata: draft.ai_metadata, context_snapshot: draft.context_snapshot, visitor_location: draft.visitor_location }, null, 2))}</pre>
+        <label>Draft Details &amp; Context</label>
+        <div id="md-meta-box">${renderDraftMetadataCard(draft)}</div>
       </div>
     `;
     openModal(`Draft ${String(draft.id).slice(0, 8)} (${draft.status})`, wrap);
@@ -301,7 +302,7 @@ export async function renderEmails(container) {
             project_id: draft.project_id ? String(draft.project_id) : null,
           },
         });
-        wrap.querySelector("#md-spam-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+        wrap.querySelector("#md-spam-out").innerHTML = renderSpamCheckCard(res);
         toast(`Spam score: ${res.spam_score} (${res.risk_level})`, res.passed ? "success" : "warning");
       } catch (e) {
         toast(e.message, "error");
@@ -383,7 +384,19 @@ export async function renderEmails(container) {
         },
       });
       toast(`Draft created (${res.email?.status || "draft"}) — Spam score ${res.spam_check?.spam_score ?? 0}`, "success");
-      out.innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      const em = res.email || {};
+      const ld = res.lead || {};
+      out.innerHTML = renderEmailPreviewCard({
+        title: "Manual Draft Created",
+        status: em.status || "draft",
+        subject: em.subject,
+        body: em.body,
+        recipientEmail: ld.email || em.context_snapshot?.recipient_email,
+        recipientName: ld.name || em.context_snapshot?.recipient_name,
+        emailType: em.email_type,
+        tone: em.tone,
+        spamCheck: res.spam_check,
+      });
       loadEmails();
     } catch (err) {
       out.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
@@ -410,7 +423,19 @@ export async function renderEmails(container) {
         },
       });
       toast("Email generated!", "success");
-      out.innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      const draft = res.email || res;
+      out.innerHTML = renderEmailPreviewCard({
+        title: "AI Generated Draft",
+        status: draft.status || res.status || "draft",
+        subject: draft.subject,
+        body: draft.body,
+        recipientEmail: draft.recipient_email || draft.context_snapshot?.recipient_email,
+        recipientName: draft.recipient_name || draft.context_snapshot?.recipient_name,
+        emailType: draft.email_type,
+        tone: draft.tone,
+        confidenceScore: draft.ai_metadata?.confidence_score,
+        notes: draft.ai_metadata?.personalization_notes,
+      });
       loadEmails();
     } catch (err) {
       out.innerHTML = "";
@@ -426,7 +451,7 @@ export async function renderEmails(container) {
         method: "POST",
         body: { email, project_id: state.projectId || null },
       });
-      document.getElementById("em-vr-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      document.getElementById("em-vr-out").innerHTML = renderVerificationCard(res);
       toast(res.valid ? `Valid (${res.domain})` : `Blocked: ${res.reason}`, res.valid ? "success" : "warning");
     } catch (err) {
       toast(err.message, "error");
@@ -455,7 +480,7 @@ export async function renderEmails(container) {
         method: "POST",
         body: { subject, body, recipient_email, email_type: "cold_outreach", project_id: state.projectId || null },
       });
-      document.getElementById("em-sp-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      document.getElementById("em-sp-out").innerHTML = renderSpamCheckCard(res);
       toast(`Spam score: ${res.spam_score} (${res.risk_level}) — ${res.passed ? "PASSED" : "BLOCKED"}`, res.passed ? "success" : "warning");
     } catch (err) {
       toast(err.message, "error");

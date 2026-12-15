@@ -66,7 +66,7 @@ export async function renderPolicy(container) {
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">Deliverability &amp; Anti-Spam Controls (Phases 1–5)</h3>
-        <button id="pol-save-visual" class="btn btn-primary btn-sm">Save Deliverability Settings</button>
+        <button id="pol-save-visual" class="btn btn-primary btn-sm">Save Policy Settings</button>
       </div>
       <div class="form-grid">
         <label class="checkbox-row"><input id="pd-spam-en" type="checkbox" /> Pre-Send Spam Linter (Phase 1)</label>
@@ -82,18 +82,108 @@ export async function renderPolicy(container) {
         <label class="checkbox-row"><input id="pd-plain" type="checkbox" /> Plain-Text Cold Mode (Phase 5)</label>
         <label class="checkbox-row"><input id="pd-align" type="checkbox" /> Require Aligned Tracking Domain (Phase 5)</label>
         <div class="form-group"><label>Custom Tracking Domain</label><input id="pd-track-dom" type="text" placeholder="https://track.yourdomain.com" /></div>
+        <label class="checkbox-row"><input id="pd-auto-pause" type="checkbox" /> Auto-Pause Sender on Breach</label>
+        <div class="form-group"><label>Breach Cooldown (Hours)</label><input id="pd-cooldown-h" type="number" min="1" value="24" /></div>
+        <label class="checkbox-row"><input id="pd-auto-sup-bounce" type="checkbox" /> Auto-Suppress Hard Bounces</label>
+        <label class="checkbox-row"><input id="pd-pause-auth" type="checkbox" /> Pause Sender on Auth Failure</label>
+        <div class="form-group"><label>Max Follow-Ups per Lead</label><input id="pd-max-fu" type="number" min="0" value="3" /></div>
+        <label class="checkbox-row"><input id="pd-stop-reply" type="checkbox" /> Stop Follow-Ups on Reply</label>
+        <label class="checkbox-row"><input id="pd-req-consent" type="checkbox" /> Require Opt-In Consent</label>
+        <label class="checkbox-row"><input id="pd-recip-tz" type="checkbox" /> Use Recipient Timezone Window</label>
       </div>
     </div>
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">Effective Policy JSON (${state.projectId ? `Campaign ${state.projectId.slice(0, 8)}` : "Org-Wide"})</h3>
+        <h3 class="card-title">Campaign Rules &amp; Automation Policy (${state.projectId ? `Campaign ${state.projectId.slice(0, 8)}` : "Org-Wide"})</h3>
         <div class="actions-row">
-          <label class="checkbox-row"><input id="pol-strict" type="checkbox" /> Strict mode</label>
-          <button id="pol-save-btn" class="btn btn-success btn-sm">Save Policy JSON</button>
+          <label class="checkbox-row"><input id="pol-strict" type="checkbox" /> Strict Campaign Override Only</label>
+          <button id="pol-save-btn" class="btn btn-success btn-sm">Save All Policy Rules</button>
         </div>
       </div>
-      <textarea id="pol-json" class="mono" rows="18"></textarea>
+
+      <h4 class="policy-section-title">Auto-Approve Rules</h4>
+      <div class="form-grid">
+        <label class="checkbox-row"><input id="pa-en" type="checkbox" /> Enable Auto-Approve</label>
+        <div class="form-group">
+          <label>Approval Mode</label>
+          <select id="pa-mode">
+            <option value="ai_review">ai_review (confidence check)</option>
+            <option value="always">always (auto-approve all valid)</option>
+          </select>
+        </div>
+        <div class="form-group"><label>Cold Min Confidence (0–100)</label><input id="pa-conf" type="number" min="0" max="100" value="75" /></div>
+        <div class="form-group"><label>Follow-Up Min Confidence (0 = off)</label><input id="pa-conf-fu" type="number" min="0" max="100" value="0" /></div>
+        <div class="form-group"><label>Max Auto-Approvals / Day</label><input id="pa-max-day" type="number" min="0" value="50" /></div>
+        <label class="checkbox-row"><input id="pa-req-sum" type="checkbox" /> Require Lead Summary</label>
+        <div class="form-group" style="grid-column:1 / -1">
+          <label>Excluded Email Types from Auto-Approve</label>
+          <div class="actions-row" id="pa-excl-wrap">
+            ${["cold_outreach", "follow_up", "re_engagement", "intro", "custom"]
+              .map((t) => `<label class="checkbox-row"><input type="checkbox" data-excl-type="${t}" /> ${t}</label>`)
+              .join("")}
+          </div>
+        </div>
+      </div>
+
+      <hr class="section-divider" />
+      <h4 class="policy-section-title">Sending Window &amp; Rate Limits</h4>
+      <div class="form-grid">
+        <label class="checkbox-row"><input id="pw-en" type="checkbox" /> Enforce Sending Window</label>
+        <div class="form-group"><label>Default Timezone</label><input id="pw-tz" type="text" placeholder="Asia/Kolkata" /></div>
+        <div class="form-group"><label>Start Hour (0–23)</label><input id="pw-start" type="number" min="0" max="23" value="9" /></div>
+        <div class="form-group"><label>End Hour (0–23)</label><input id="pw-end" type="number" min="0" max="23" value="18" /></div>
+        <div class="form-group" style="grid-column:1 / -1">
+          <label>Allowed Sending Days</label>
+          <div class="actions-row" id="pw-days-wrap">
+            ${["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+              .map((d) => `<label class="checkbox-row"><input type="checkbox" data-win-day="${d}" /> ${d.toUpperCase()}</label>`)
+              .join("")}
+          </div>
+        </div>
+        <div class="form-group" style="grid-column:1 / -1"><label>Excluded Dates (comma-separated YYYY-MM-DD)</label><input id="pw-excl-dates" type="text" placeholder="2026-12-25, 2027-01-01" /></div>
+        <div class="form-group"><label>Max Emails / Day (0 = unlimited)</label><input id="pr-day" type="number" min="0" value="0" /></div>
+        <div class="form-group"><label>Max Emails / Hour (0 = unlimited)</label><input id="pr-hour" type="number" min="0" value="0" /></div>
+        <div class="form-group"><label>Max / Mailbox / Day (0 = sender limit)</label><input id="pr-mb-day" type="number" min="0" value="0" /></div>
+        <div class="form-group"><label>Min Delay Between Sends (sec)</label><input id="pr-min-d" type="number" min="0" value="10" /></div>
+        <div class="form-group"><label>Max Delay Between Sends (sec)</label><input id="pr-max-d" type="number" min="0" value="30" /></div>
+        <div class="form-group"><label>Max / Recipient / Week</label><input id="pr-rcp-wk" type="number" min="1" value="2" /></div>
+        <div class="form-group"><label>Min Days Between Recipient Emails</label><input id="pr-rcp-days" type="number" min="0" value="2" /></div>
+      </div>
+
+      <hr class="section-divider" />
+      <h4 class="policy-section-title">Tracking, Content Rules, Rotation &amp; AI Defaults</h4>
+      <div class="form-grid">
+        <label class="checkbox-row"><input id="pt-open" type="checkbox" /> Track Email Opens (Pixel)</label>
+        <label class="checkbox-row"><input id="pt-click" type="checkbox" /> Track Link Clicks</label>
+        <label class="checkbox-row"><input id="pc-req-plain" type="checkbox" /> Include Plain-Text Part</label>
+        <label class="checkbox-row"><input id="pc-req-unsub" type="checkbox" /> Require Unsubscribe in Linter</label>
+        <div class="form-group"><label>Max Links per Email (0 = no limit)</label><input id="pc-links" type="number" min="0" value="0" /></div>
+        <div class="form-group"><label>Max Images per Email (0 = no limit)</label><input id="pc-imgs" type="number" min="0" value="0" /></div>
+        <div class="form-group" style="grid-column:1 / -1"><label>Forbidden Words (comma-separated)</label><input id="pc-forbid" type="text" placeholder="guaranteed, risk-free, act now" /></div>
+        <div class="form-group">
+          <label>Sender Rotation Strategy</label>
+          <select id="prot-strat">
+            <option value="domain_balanced">domain_balanced</option>
+            <option value="round_robin">round_robin</option>
+            <option value="capacity_weighted">capacity_weighted</option>
+            <option value="health_based">health_based</option>
+          </select>
+        </div>
+        <div class="form-group"><label>Same-Domain Cooldown (sec)</label><input id="prot-cool" type="number" min="0" value="60" /></div>
+        <label class="checkbox-row"><input id="prot-stick" type="checkbox" /> Follow-Up Thread Stickiness</label>
+        <label class="checkbox-row"><input id="pai-en" type="checkbox" /> AI Personalization Enabled</label>
+        <div class="form-group">
+          <label>Default AI Tone</label>
+          <select id="pai-tone">
+            <option value="professional">professional</option>
+            <option value="casual">casual</option>
+            <option value="consultative">consultative</option>
+            <option value="friendly">friendly</option>
+          </select>
+        </div>
+        <div class="form-group" style="grid-column:1 / -1"><label>Campaign AI Custom Prompt</label><input id="pai-prompt" type="text" placeholder="Optional campaign-wide writing instructions..." /></div>
+      </div>
     </div>
 
     <div class="card">
@@ -104,6 +194,199 @@ export async function renderPolicy(container) {
       <div id="pol-health" class="empty-state">Loading snapshots…</div>
     </div>
   `;
+
+  let currentPolicy = {};
+
+  function populatePolicyForm(policy) {
+    currentPolicy = JSON.parse(JSON.stringify(policy || {}));
+    const cr = policy.content_rules || {};
+    const tr = policy.tracking || {};
+    const dg = policy.deliverability_guardrails || {};
+    const aa = policy.auto_approve || {};
+    const sw = policy.sending_window || {};
+    const sws = policy.sending_windows || {};
+    const rl = policy.rate_limits || {};
+    const rot = policy.rotation || {};
+    const ai = policy.ai_customization || {};
+
+    document.getElementById("pd-spam-en").checked = cr.spam_check_enabled !== false;
+    document.getElementById("pd-spam-max").value = cr.max_spam_score ?? 60;
+    document.getElementById("pd-unsub").checked = tr.unsubscribe_link !== false;
+    document.getElementById("pd-req-dns").checked = Boolean(dg.require_dns_verification);
+    document.getElementById("pd-bl-chk").checked = dg.blacklist_check_enabled !== false;
+    document.getElementById("pd-max-bounce").value = dg.max_bounce_rate_percent ?? 5;
+    document.getElementById("pd-max-comp").value = dg.max_complaint_rate_percent ?? 0.1;
+    document.getElementById("pd-verify-mx").checked = dg.verify_recipient_mx !== false;
+    document.getElementById("pd-block-disp").checked = dg.block_disposable_emails !== false;
+    document.getElementById("pd-block-role").checked = Boolean(dg.block_role_emails);
+    document.getElementById("pd-plain").checked = Boolean(cr.plain_text_only);
+    document.getElementById("pd-align").checked = Boolean(tr.require_aligned_tracking_domain);
+    document.getElementById("pd-track-dom").value = tr.tracking_domain || "";
+    document.getElementById("pd-auto-pause").checked = dg.auto_pause_on_breach !== false;
+    document.getElementById("pd-cooldown-h").value = dg.cooldown_hours ?? 24;
+    document.getElementById("pd-auto-sup-bounce").checked = dg.auto_suppress_on_bounce !== false;
+    document.getElementById("pd-pause-auth").checked = Boolean(dg.pause_sender_on_auth_fail);
+    document.getElementById("pd-max-fu").value = dg.max_follow_ups ?? 3;
+    document.getElementById("pd-stop-reply").checked = dg.stop_on_reply !== false;
+    document.getElementById("pd-req-consent").checked = Boolean(dg.require_recipient_consent);
+    document.getElementById("pd-recip-tz").checked = dg.use_recipient_timezone !== false;
+
+    document.getElementById("pa-en").checked = Boolean(aa.enabled);
+    document.getElementById("pa-mode").value = aa.mode || "ai_review";
+    document.getElementById("pa-conf").value = aa.min_confidence_score ?? 75;
+    document.getElementById("pa-conf-fu").value = aa.min_confidence_score_follow_up ?? 0;
+    document.getElementById("pa-max-day").value = aa.max_auto_approvals_per_day ?? 50;
+    document.getElementById("pa-req-sum").checked = aa.require_lead_summary !== false;
+    const excl = new Set(aa.excluded_email_types || []);
+    document.querySelectorAll("input[data-excl-type]").forEach((cb) => {
+      cb.checked = excl.has(cb.dataset.exclType);
+    });
+
+    document.getElementById("pw-en").checked = Boolean(sw.enabled || sws.enabled);
+    document.getElementById("pw-tz").value = sw.timezone || sws.timezone || "Asia/Kolkata";
+    document.getElementById("pw-start").value = sw.start_hour ?? 9;
+    document.getElementById("pw-end").value = sw.end_hour ?? 18;
+    const activeDays = new Set(sw.days || sws.windows?.[0]?.days || ["mon", "tue", "wed", "thu", "fri"]);
+    document.querySelectorAll("input[data-win-day]").forEach((cb) => {
+      cb.checked = activeDays.has(cb.dataset.winDay);
+    });
+    document.getElementById("pw-excl-dates").value = (sws.excluded_dates || []).join(", ");
+
+    document.getElementById("pr-day").value = rl.max_emails_per_day ?? rl.max_per_day ?? 0;
+    document.getElementById("pr-hour").value = rl.max_emails_per_hour ?? 0;
+    document.getElementById("pr-mb-day").value = rl.max_emails_per_mailbox_per_day ?? 0;
+    document.getElementById("pr-min-d").value = rl.min_delay_between_emails_seconds ?? 10;
+    document.getElementById("pr-max-d").value = rl.max_delay_between_emails_seconds ?? 30;
+    document.getElementById("pr-rcp-wk").value = rl.max_emails_per_recipient_per_week ?? 2;
+    document.getElementById("pr-rcp-days").value = rl.min_days_between_recipient_emails ?? 2;
+
+    document.getElementById("pt-open").checked = tr.open_tracking !== false;
+    document.getElementById("pt-click").checked = tr.click_tracking !== false;
+    document.getElementById("pc-req-plain").checked = Boolean(cr.require_plain_text_version);
+    document.getElementById("pc-req-unsub").checked = Boolean(cr.require_unsubscribe);
+    document.getElementById("pc-links").value = cr.max_links_per_email ?? 0;
+    document.getElementById("pc-imgs").value = cr.max_image_count ?? 0;
+    document.getElementById("pc-forbid").value = (cr.forbidden_words || []).join(", ");
+
+    document.getElementById("prot-strat").value = rot.strategy || policy.sender_rotation || "domain_balanced";
+    document.getElementById("prot-cool").value = rot.domain_cooldown_seconds ?? 60;
+    document.getElementById("prot-stick").checked = rot.thread_stickiness !== false;
+    document.getElementById("pai-en").checked = ai.enabled !== false;
+    document.getElementById("pai-tone").value = ai.default_tone || "professional";
+    document.getElementById("pai-prompt").value = ai.custom_prompt || "";
+  }
+
+  function collectPolicyFromForm() {
+    const base = JSON.parse(JSON.stringify(currentPolicy || {}));
+    const winDays = Array.from(document.querySelectorAll("input[data-win-day]:checked")).map((c) => c.dataset.winDay);
+    const exclTypes = Array.from(document.querySelectorAll("input[data-excl-type]:checked")).map((c) => c.dataset.exclType);
+    const exclDates = document.getElementById("pw-excl-dates").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const startH = Number(document.getElementById("pw-start").value) || 0;
+    const endH = Number(document.getElementById("pw-end").value) || 18;
+    const tz = document.getElementById("pw-tz").value.trim() || "Asia/Kolkata";
+    const winEn = document.getElementById("pw-en").checked;
+    const rotStrat = document.getElementById("prot-strat").value;
+    const openTrk = document.getElementById("pt-open").checked;
+    const clickTrk = document.getElementById("pt-click").checked;
+
+    base.content_rules = {
+      ...(base.content_rules || {}),
+      spam_check_enabled: document.getElementById("pd-spam-en").checked,
+      max_spam_score: Number(document.getElementById("pd-spam-max").value) || 60,
+      plain_text_only: document.getElementById("pd-plain").checked,
+      require_plain_text_version: document.getElementById("pc-req-plain").checked,
+      require_unsubscribe: document.getElementById("pc-req-unsub").checked,
+      max_links_per_email: Number(document.getElementById("pc-links").value) || 0,
+      max_image_count: Number(document.getElementById("pc-imgs").value) || 0,
+      forbidden_words: document.getElementById("pc-forbid").value.split(",").map((s) => s.trim()).filter(Boolean),
+    };
+    base.tracking = {
+      ...(base.tracking || {}),
+      open_tracking: openTrk,
+      inject_pixel: openTrk,
+      click_tracking: clickTrk,
+      rewrite_links: clickTrk,
+      unsubscribe_link: document.getElementById("pd-unsub").checked,
+      require_aligned_tracking_domain: document.getElementById("pd-align").checked,
+      tracking_domain: document.getElementById("pd-track-dom").value.trim(),
+    };
+    base.deliverability_guardrails = {
+      ...(base.deliverability_guardrails || {}),
+      require_dns_verification: document.getElementById("pd-req-dns").checked,
+      blacklist_check_enabled: document.getElementById("pd-bl-chk").checked,
+      max_bounce_rate_percent: Number(document.getElementById("pd-max-bounce").value) || 5,
+      max_complaint_rate_percent: Number(document.getElementById("pd-max-comp").value) || 0.1,
+      verify_recipient_mx: document.getElementById("pd-verify-mx").checked,
+      block_disposable_emails: document.getElementById("pd-block-disp").checked,
+      block_role_emails: document.getElementById("pd-block-role").checked,
+      auto_pause_on_breach: document.getElementById("pd-auto-pause").checked,
+      cooldown_hours: Number(document.getElementById("pd-cooldown-h").value) || 24,
+      auto_suppress_on_bounce: document.getElementById("pd-auto-sup-bounce").checked,
+      pause_sender_on_auth_fail: document.getElementById("pd-pause-auth").checked,
+      max_follow_ups: Number(document.getElementById("pd-max-fu").value) || 0,
+      stop_on_reply: document.getElementById("pd-stop-reply").checked,
+      require_recipient_consent: document.getElementById("pd-req-consent").checked,
+      use_recipient_timezone: document.getElementById("pd-recip-tz").checked,
+    };
+    base.auto_approve = {
+      ...(base.auto_approve || {}),
+      enabled: document.getElementById("pa-en").checked,
+      mode: document.getElementById("pa-mode").value,
+      min_confidence_score: Number(document.getElementById("pa-conf").value) || 0,
+      min_confidence_score_follow_up: Number(document.getElementById("pa-conf-fu").value) || 0,
+      max_auto_approvals_per_day: Number(document.getElementById("pa-max-day").value) || 0,
+      require_lead_summary: document.getElementById("pa-req-sum").checked,
+      excluded_email_types: exclTypes,
+    };
+    base.sending_window = {
+      ...(base.sending_window || {}),
+      enabled: winEn,
+      timezone: tz,
+      start_hour: startH,
+      end_hour: endH,
+      days: winDays,
+    };
+    base.sending_windows = {
+      ...(base.sending_windows || {}),
+      enabled: winEn,
+      timezone: tz,
+      excluded_dates: exclDates,
+      windows: [{ days: winDays, start: `${String(startH).padStart(2, "0")}:00`, end: `${String(endH).padStart(2, "0")}:00` }],
+    };
+    base.rate_limits = {
+      ...(base.rate_limits || {}),
+      max_emails_per_day: Number(document.getElementById("pr-day").value) || 0,
+      max_emails_per_hour: Number(document.getElementById("pr-hour").value) || 0,
+      max_emails_per_mailbox_per_day: Number(document.getElementById("pr-mb-day").value) || 0,
+      min_delay_between_emails_seconds: Number(document.getElementById("pr-min-d").value) || 0,
+      max_delay_between_emails_seconds: Number(document.getElementById("pr-max-d").value) || 0,
+      max_emails_per_recipient_per_week: Number(document.getElementById("pr-rcp-wk").value) || 1,
+      min_days_between_recipient_emails: Number(document.getElementById("pr-rcp-days").value) || 0,
+    };
+    base.sender_rotation = rotStrat;
+    base.rotation = {
+      ...(base.rotation || {}),
+      strategy: rotStrat,
+      domain_cooldown_seconds: Number(document.getElementById("prot-cool").value) || 0,
+      thread_stickiness: document.getElementById("prot-stick").checked,
+    };
+    base.ai_customization = {
+      ...(base.ai_customization || {}),
+      enabled: document.getElementById("pai-en").checked,
+      default_tone: document.getElementById("pai-tone").value,
+      custom_prompt: document.getElementById("pai-prompt").value.trim(),
+    };
+    return base;
+  }
+
+  async function savePolicyFromForm(successMsg) {
+    try {
+      const body = collectPolicyFromForm();
+      currentPolicy = body;
+      await apiFetch(`/api/policy/${qs({ project_id: state.projectId })}`, { method: "PUT", body });
+      toast(successMsg, "success");
+    } catch (e) { toast(e.message, "error"); }
+  }
 
   async function loadAll() {
     if (!state.token) return;
@@ -118,23 +401,7 @@ export async function renderPolicy(container) {
         apiFetch("/api/policy/health"),
       ]);
 
-      document.getElementById("pol-json").value = JSON.stringify(policy, null, 2);
-      const cr = policy.content_rules || {};
-      const tr = policy.tracking || {};
-      const dg = policy.deliverability_guardrails || {};
-      document.getElementById("pd-spam-en").checked = cr.spam_check_enabled !== false;
-      document.getElementById("pd-spam-max").value = cr.max_spam_score ?? 60;
-      document.getElementById("pd-unsub").checked = tr.unsubscribe_link !== false;
-      document.getElementById("pd-req-dns").checked = Boolean(dg.require_dns_verification);
-      document.getElementById("pd-bl-chk").checked = dg.blacklist_check_enabled !== false;
-      document.getElementById("pd-max-bounce").value = dg.max_bounce_rate_percent ?? 5;
-      document.getElementById("pd-max-comp").value = dg.max_complaint_rate_percent ?? 0.1;
-      document.getElementById("pd-verify-mx").checked = dg.verify_recipient_mx !== false;
-      document.getElementById("pd-block-disp").checked = dg.block_disposable_emails !== false;
-      document.getElementById("pd-block-role").checked = Boolean(dg.block_role_emails);
-      document.getElementById("pd-plain").checked = Boolean(cr.plain_text_only);
-      document.getElementById("pd-align").checked = Boolean(tr.require_aligned_tracking_domain);
-      document.getElementById("pd-track-dom").value = tr.tracking_domain || "";
+      populatePolicyForm(policy);
 
       document.getElementById("pol-preset-sel").innerHTML = (presets.presets || [])
         .map((p) => `<option value="${esc(p.id)}">${esc(p.label)} — ${esc(p.description)}</option>`)
@@ -188,44 +455,8 @@ export async function renderPolicy(container) {
     } catch (e) { toast(e.message, "error"); }
   }
 
-  document.getElementById("pol-save-visual").onclick = async () => {
-    try {
-      const parsed = JSON.parse(document.getElementById("pol-json").value || "{}");
-      parsed.content_rules = {
-        ...(parsed.content_rules || {}),
-        spam_check_enabled: document.getElementById("pd-spam-en").checked,
-        max_spam_score: Number(document.getElementById("pd-spam-max").value) || 60,
-        plain_text_only: document.getElementById("pd-plain").checked,
-      };
-      parsed.tracking = {
-        ...(parsed.tracking || {}),
-        unsubscribe_link: document.getElementById("pd-unsub").checked,
-        require_aligned_tracking_domain: document.getElementById("pd-align").checked,
-        tracking_domain: document.getElementById("pd-track-dom").value.trim(),
-      };
-      parsed.deliverability_guardrails = {
-        ...(parsed.deliverability_guardrails || {}),
-        require_dns_verification: document.getElementById("pd-req-dns").checked,
-        blacklist_check_enabled: document.getElementById("pd-bl-chk").checked,
-        max_bounce_rate_percent: Number(document.getElementById("pd-max-bounce").value) || 5,
-        max_complaint_rate_percent: Number(document.getElementById("pd-max-comp").value) || 0.1,
-        verify_recipient_mx: document.getElementById("pd-verify-mx").checked,
-        block_disposable_emails: document.getElementById("pd-block-disp").checked,
-        block_role_emails: document.getElementById("pd-block-role").checked,
-      };
-      document.getElementById("pol-json").value = JSON.stringify(parsed, null, 2);
-      await apiFetch(`/api/policy/${qs({ project_id: state.projectId })}`, { method: "PUT", body: parsed });
-      toast("Deliverability settings saved!", "success");
-    } catch (e) { toast(e.message, "error"); }
-  };
-
-  document.getElementById("pol-save-btn").onclick = async () => {
-    try {
-      const parsed = JSON.parse(document.getElementById("pol-json").value);
-      await apiFetch(`/api/policy/${qs({ project_id: state.projectId })}`, { method: "PUT", body: parsed });
-      toast("Policy saved!", "success");
-    } catch (e) { toast(e.message, "error"); }
-  };
+  document.getElementById("pol-save-visual").onclick = () => savePolicyFromForm("Policy settings saved!");
+  document.getElementById("pol-save-btn").onclick = () => savePolicyFromForm("All policy rules saved!");
 
   document.getElementById("pol-apply-preset").onclick = async () => {
     const project_id = document.getElementById("pol-preset-pid").value.trim();

@@ -1,4 +1,5 @@
 import { apiFetch, state, toast, esc, statusBadge } from "../api.js";
+import { renderKvGrid } from "../renderers.js";
 
 export async function renderWarmup(container) {
   container.innerHTML = `
@@ -113,13 +114,27 @@ export async function renderWarmup(container) {
       document.getElementById("wu-mode").value = stats.warmup_mode || "peer_pool";
       document.getElementById("wu-pool-en").checked = Boolean(stats.is_warmup_pool_enabled);
 
+      const schedEntries = Object.entries(stats.schedule || {});
+      const schedHtml = schedEntries.length
+        ? `<div style="margin-top:8px">
+            <div class="kv-label" style="margin-bottom:6px">Daily Volume Ramp Schedule</div>
+            <div class="chip-list">
+              ${schedEntries
+                .map(
+                  ([day, limit]) => `<span class="badge ${Number(day) === Number(stats.warm_up_day) ? "badge-green" : ""}">Day ${esc(day)}: ${esc(limit)}/day</span>`
+                )
+                .join("")}
+            </div>
+          </div>`
+        : `<div class="stat-sub">No custom ramp schedule loaded.</div>`;
+
       document.getElementById("wu-stats").innerHTML = `
         <div class="grid-3" style="margin-bottom:10px">
           <div class="stat-card"><div class="stat-label">Status</div><div class="stat-value">${statusBadge(stats.warm_up_status)}</div><div class="stat-sub">Day ${stats.warm_up_day}/${stats.total_days}</div></div>
           <div class="stat-card"><div class="stat-label">Sent Today / Limit</div><div class="stat-value">${stats.warmup_sent_today} / ${stats.daily_limit}</div><div class="stat-sub">Total Sent: ${stats.total_warmup_sent}</div></div>
           <div class="stat-card"><div class="stat-label">Health / Rescued</div><div class="stat-value">${stats.health_score}% / ${stats.spam_rescued_count}</div><div class="stat-sub">Replies: ${stats.total_replies}${stats.inbox_placement_rate != null ? ` • Inbox: ${stats.inbox_placement_rate}%` : ""}</div></div>
         </div>
-        <pre class="json-box">${esc(JSON.stringify(stats.schedule, null, 2))}</pre>
+        ${schedHtml}
       `;
 
       const rows = logs.logs || [];
@@ -212,7 +227,15 @@ export async function renderWarmup(container) {
       const id = sid(); if (!id) return;
       try {
         const res = await apiFetch(`/api/senders/${id}/warmup/${endpoint}`, { method: "POST" });
-        document.getElementById("wu-test-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+        const outEl = document.getElementById("wu-test-out");
+        if (endpoint === "dispatch-test") {
+          outEl.innerHTML = `<div class="result-panel"><div class="result-header"><strong>P2P Warmup Dispatch</strong>${statusBadge(res.status)}</div>${renderKvGrid([["From", res.from], ["To Peer", res.to]])}</div>`;
+        } else if (endpoint === "imap-scan-test") {
+          outEl.innerHTML = `<div class="result-panel"><div class="result-header"><strong>IMAP Spam Rescue Scan</strong>${statusBadge(res.status)}</div>${renderKvGrid([["Sender", res.sender], ["Opened", res.opened_count ?? 0], ["Spam Rescued", res.rescued_count ?? 0], ["Auto-Replies", res.replied_count ?? 0]])}</div>`;
+        } else {
+          const evalRes = res.result || {};
+          outEl.innerHTML = `<div class="result-panel"><div class="result-header"><strong>Day Advancement Evaluation</strong>${statusBadge(evalRes.decision || res.status)}</div>${renderKvGrid([["Day", evalRes.day_number ?? "—"], ["New Daily Limit", evalRes.new_daily_limit ?? "—"], ["Health Score", evalRes.health_score !== undefined ? `${evalRes.health_score}%` : "—"], ["Status", evalRes.status || res.status]])}</div>`;
+        }
         toast(`${endpoint} completed`, "success");
         loadWarmup();
       } catch (e) { toast(e.message, "error"); }

@@ -1,4 +1,5 @@
 import { apiFetch, state, qs, toast, esc, statusBadge, openModal, closeModal } from "../api.js";
+import { renderDnsHealthReport, renderKvGrid, renderMeter } from "../renderers.js";
 
 export async function renderSenders(container) {
   container.innerHTML = `
@@ -158,12 +159,12 @@ export async function renderSenders(container) {
             } else if (act === "dns") {
               const r = await apiFetch(`/api/senders/${id}/verify-dns`, { method: "POST" });
               toast(r.summary || "DNS checked", r.is_verified ? "success" : "warning");
-              openModal(`DNS Records — ${s.domain}`, `<pre class="json-box">${esc(JSON.stringify(r, null, 2))}</pre>`);
+              openModal(`DNS Records — ${s.domain}`, renderDnsHealthReport(r));
               loadSenders();
             } else if (act === "health") {
               const r = await apiFetch(`/api/senders/${id}/check-health`, { method: "POST" });
               toast(r.summary || "Health checked", r.blacklist_status === "clean" ? "success" : "error");
-              openModal(`Domain Health & DNSBL — ${s.domain}`, `<pre class="json-box">${esc(JSON.stringify(r, null, 2))}</pre>`);
+              openModal(`Domain Health & DNSBL — ${s.domain}`, renderDnsHealthReport(r));
               loadSenders();
             } else if (act === "send-test") {
               openSendTestModal(s);
@@ -253,7 +254,16 @@ export async function renderSenders(container) {
     wrap.querySelector("#im-test").onclick = async () => {
       try {
         const res = await apiFetch(`/api/senders/${sender.id}/test-imap`, { method: "POST" });
-        wrap.querySelector("#im-out").innerHTML = `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`;
+        wrap.querySelector("#im-out").innerHTML = `
+          <div class="result-panel">
+            <div class="result-header">
+              <strong>IMAP Connection Test</strong>
+              ${statusBadge(res.success ? "connected" : "failed")}
+            </div>
+            <div class="callout ${res.success ? "callout-success" : "callout-danger"}">${esc(res.message || "")}</div>
+            ${res.total_messages !== undefined ? renderKvGrid([["Inbox Messages", res.total_messages]]) : ""}
+          </div>
+        `;
         toast(res.message, res.success ? "success" : "error");
       } catch (e) {
         toast(e.message, "error");
@@ -304,7 +314,25 @@ export async function renderSenders(container) {
   document.getElementById("snd-presets-btn").onclick = async () => {
     try {
       const res = await apiFetch("/api/senders/presets");
-      openModal("SMTP Provider Presets", `<pre class="json-box">${esc(JSON.stringify(res, null, 2))}</pre>`);
+      const presets = res.presets || [];
+      openModal(
+        "SMTP Provider Presets",
+        presets.length
+          ? `<div class="table-wrap"><table>
+              <thead><tr><th>Provider</th><th>Display Name</th><th>Daily Limit</th><th>Hourly Limit</th><th>Min Delay (s)</th></tr></thead>
+              <tbody>${presets
+                .map(
+                  (p) => `<tr>
+                    <td><span class="badge badge-blue">${esc(p.provider)}</span></td>
+                    <td><strong>${esc(p.display_name || p.provider)}</strong></td>
+                    <td>${p.daily_limit ?? "—"}</td>
+                    <td>${p.hourly_limit ?? "—"}</td>
+                    <td>${p.min_delay_seconds ?? p.min_delay ?? "—"}</td>
+                  </tr>`
+                )
+                .join("")}</tbody></table></div>`
+          : `<div class="empty-state">No presets available.</div>`
+      );
     } catch (e) { toast(e.message, "error"); }
   };
 
@@ -344,7 +372,53 @@ export async function renderSenders(container) {
     const box = document.getElementById("rot-stats-box");
     try {
       const stats = await apiFetch(`/api/senders/campaign/${pid}/rotation-stats`);
-      box.innerHTML = `<pre class="json-box">${esc(JSON.stringify(stats, null, 2))}</pre>`;
+      const domains = stats.domains || [];
+      const rSenders = stats.senders || [];
+      box.className = "";
+      box.innerHTML = `
+        <div class="result-panel">
+          ${renderKvGrid([
+            ["Active Mailboxes", `${stats.active_in_rotation ?? 0} / ${stats.total_senders ?? 0}`],
+            ["Domains", stats.total_domains ?? domains.length],
+            ["Sent Today", `${stats.total_sent_today ?? 0} / ${stats.total_daily_capacity ?? 0}`],
+            ["Remaining Today", stats.total_remaining_today ?? 0],
+          ])}
+          ${
+            domains.length
+              ? `<div><div class="kv-label" style="margin-bottom:4px">Domain Distribution</div>
+                  <div class="table-wrap"><table>
+                    <thead><tr><th>Domain</th><th>Mailboxes</th><th>Sent / Capacity</th><th>Remaining</th></tr></thead>
+                    <tbody>${domains
+                      .map(
+                        (d) => `<tr>
+                          <td><strong>${esc(d.domain)}</strong></td>
+                          <td>${d.mailboxes_count}</td>
+                          <td>${d.sent_today} / ${d.total_capacity}</td>
+                          <td>${d.remaining_today}</td>
+                        </tr>`
+                      )
+                      .join("")}</tbody></table></div></div>`
+              : ""
+          }
+          ${
+            rSenders.length
+              ? `<div><div class="kv-label" style="margin-bottom:4px">Assigned Mailboxes</div>
+                  <div class="table-wrap"><table>
+                    <thead><tr><th>Mailbox</th><th>Status</th><th>Sent Today</th><th>Health</th></tr></thead>
+                    <tbody>${rSenders
+                      .map(
+                        (s) => `<tr>
+                          <td><strong>${esc(s.email)}</strong> ${s.is_primary ? `<span class="badge badge-blue">Primary</span>` : ""}</td>
+                          <td>${statusBadge(s.is_active ? "active" : "paused")}</td>
+                          <td>${s.sent_today} / ${s.daily_limit}<div style="margin-top:4px">${renderMeter(s.sent_today, s.daily_limit)}</div></td>
+                          <td>${s.health_score ?? 100}%</td>
+                        </tr>`
+                      )
+                      .join("")}</tbody></table></div></div>`
+              : `<div class="stat-sub">No senders assigned to this campaign yet.</div>`
+          }
+        </div>
+      `;
     } catch (e) {
       box.innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
       toast(e.message, "error");
