@@ -440,6 +440,41 @@ class TestStandaloneMode(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_document_selector_uses_bedrock_ai_when_configured(self):
+        from app.services.document_selector import DocumentSelector
+        from app.core.ai_provider import ChatResult, bedrock_ai
+
+        doc = SimpleNamespace(
+            id=uuid.uuid4(),
+            name="Healthcare Case Study",
+            original_filename="healthcare.pdf",
+            content_type="application/pdf",
+            description="Patient workflow ROI",
+            tags=["healthcare"],
+            use_when="Attach for healthcare enterprise leads",
+            file_size=2048,
+        )
+
+        async def _run():
+            fake_res = ChatResult(
+                text='```json\n{"selections": [{"document_index": 0, "confidence": 0.92, "reason": "Matches healthcare enterprise"}]}\n```'
+            )
+            with patch.object(type(bedrock_ai), "is_configured", new_callable=lambda: property(lambda self: True)), \
+                 patch.object(bedrock_ai, "chat_with_usage", new=AsyncMock(return_value=fake_res)) as mock_chat:
+                res = await DocumentSelector.select_documents(
+                    email_subject="Patient workflow idea",
+                    email_body="Hi team, sharing healthcare case study.",
+                    recipient_data={"industry": "healthcare"},
+                    candidates=[doc],
+                    max_attachments=2,
+                )
+                self.assertEqual(mock_chat.await_count, 1)
+                self.assertEqual(len(res["selected"]), 1)
+                self.assertEqual(res["selected"][0]["name"], "Healthcare Case Study")
+                self.assertAlmostEqual(res["selected"][0]["confidence"], 0.92)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

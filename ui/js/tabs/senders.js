@@ -51,7 +51,7 @@ export async function renderSenders(container) {
         <div class="form-grid" style="margin-bottom:10px">
           <div class="form-group">
             <label>Campaign Project ID</label>
-            <input id="rot-pid" type="text" value="${esc(state.projectId)}" placeholder="Project UUID" />
+            <input id="rot-pid" type="text" value="${esc(state.projectId || "00000000-0000-0000-0000-000000000000")}" placeholder="Project UUID" />
           </div>
           <div class="form-group">
             <label>Sender ID to Assign</label>

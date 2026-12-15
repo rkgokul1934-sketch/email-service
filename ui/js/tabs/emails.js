@@ -48,9 +48,13 @@ export async function renderEmails(container) {
         <span class="badge badge-blue">POST /api/emails/projects/{project_id}/records/{record_id}/emails</span>
       </div>
       <form id="em-gen-form" class="form-grid">
+        <div class="form-group" style="grid-column: 1 / -1">
+          <label>Quick-Pick Saved Lead</label>
+          <select id="em-gen-lead-sel"><option value="">— Loading saved leads… —</option></select>
+        </div>
         <div class="form-group">
           <label>Project ID (UUID)*</label>
-          <input id="em-gen-pid" type="text" required value="${esc(state.projectId)}" placeholder="Campaign UUID" />
+          <input id="em-gen-pid" type="text" required value="${esc(state.projectId || "00000000-0000-0000-0000-000000000000")}" placeholder="Campaign UUID" />
         </div>
         <div class="form-group">
           <label>Record / Lead ID (UUID)*</label>
@@ -487,6 +491,34 @@ export async function renderEmails(container) {
     }
   };
 
+  async function loadGenLeads() {
+    const sel = document.getElementById("em-gen-lead-sel");
+    if (!sel || !state.token) return;
+    try {
+      const ld = await apiFetch("/api/leads/");
+      const leads = ld.leads || [];
+      const byId = {};
+      sel.innerHTML =
+        `<option value="">— Pick a saved lead (auto-fills Project &amp; Record ID) —</option>` +
+        leads
+          .map((l) => {
+            byId[l.id] = l;
+            return `<option value="${esc(l.id)}">${esc(l.name || l.email)} (${esc(l.email)})</option>`;
+          })
+          .join("");
+      sel.onchange = () => {
+        const l = byId[sel.value];
+        if (!l) return;
+        document.getElementById("em-gen-rid").value = l.id;
+        document.getElementById("em-gen-pid").value = l.project_id || state.projectId || "00000000-0000-0000-0000-000000000000";
+      };
+    } catch (_) {
+      sel.innerHTML = `<option value="">— Paste Lead UUID below —</option>`;
+    }
+  }
+
   document.getElementById("em-load-btn").onclick = loadEmails;
-  if (state.token) await loadEmails();
+  if (state.token) {
+    await Promise.all([loadGenLeads(), loadEmails()]);
+  }
 }

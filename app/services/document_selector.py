@@ -123,25 +123,29 @@ Respond with a JSON object:
 Only include documents with confidence >= 0.6. If no documents are relevant, return {{"selections": []}}.
 Respond with ONLY the JSON, no other text."""
 
-        # Try to use the AI provider
+        # Try to use the configured Bedrock AI provider
         try:
-            from app.integrations.ai_provider import ai_provider
-            response = await ai_provider.generate(
-                prompt=prompt,
-                max_tokens=500,
+            from app.core.ai_provider import bedrock_ai
+            if not bedrock_ai.is_configured:
+                raise RuntimeError("Bedrock AI not configured")
+
+            chat_res = await bedrock_ai.chat_with_usage(
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=1200,
                 temperature=0.3,
             )
-
-            # Parse AI response
-            response_text = response.get("text", "") if isinstance(response, dict) else str(response)
+            response_text = chat_res.text or ""
 
             # Extract JSON from response (handle markdown code blocks)
             json_str = response_text.strip()
             if json_str.startswith("```"):
-                json_str = json_str.split("```")[1]
+                parts = json_str.split("```")
+                json_str = parts[1] if len(parts) > 1 else json_str
                 if json_str.startswith("json"):
                     json_str = json_str[4:]
             json_str = json_str.strip()
+            if not json_str.startswith("{") and "{" in json_str and "}" in json_str:
+                json_str = json_str[json_str.find("{"):json_str.rfind("}") + 1]
 
             result = json.loads(json_str)
             selections = result.get("selections", [])

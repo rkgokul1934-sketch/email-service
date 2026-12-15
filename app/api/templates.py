@@ -417,8 +417,12 @@ async def _resolve_preview_context(
     sender_name = ""
 
     if local_lead:
+        full_name = (local_lead.name or "").strip()
+        first_name = full_name.split()[0] if full_name else "there"
         lead_data = {
-            "name": local_lead.name,
+            "name": full_name or "there",
+            "first_name": first_name,
+            "greeting": f"Hi {first_name},",
             "email": local_lead.email,
             "company_name": local_lead.company_name,
             "country": local_lead.country,
