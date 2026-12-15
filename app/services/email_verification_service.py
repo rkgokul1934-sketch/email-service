@@ -103,6 +103,9 @@ class EmailVerificationService:
             hosts = [h for h in hosts if h]
             if hosts:
                 return {"has_mx": True, "mx_hosts": hosts[:5], "dns_error": False}
+            # RFC 7505 Null MX (e.g. "0 ."): explicit declaration that domain accepts no email;
+            # must NOT fall back to A record (prevents false positives on wildcard-A domains like .cm).
+            return {"has_mx": False, "mx_hosts": [], "dns_error": False}
         except dns.resolver.NXDOMAIN:
             return {"has_mx": False, "mx_hosts": [], "dns_error": False}
         except (dns.resolver.NoAnswer, dns.resolver.NoNameservers):

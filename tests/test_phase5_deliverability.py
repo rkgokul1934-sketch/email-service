@@ -92,6 +92,29 @@ class TestPhase5Deliverability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("550-5.1.1", parsed["diagnostic_code"])
         self.assertEqual(parsed["original_message_id"], "<orig-123@acme-outreach.com>")
 
+    def test_parse_dsn_bounce_handles_gmail_nested_delivery_status_bytes(self):
+        raw_dsn = (
+            b'From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\n'
+            b'Subject: Delivery Status Notification (Failure)\r\n'
+            b'Content-Type: multipart/report; report-type=delivery-status; boundary="b1"\r\n'
+            b'\r\n'
+            b'--b1\r\n'
+            b'Content-Type: text/plain; charset="UTF-8"\r\n\r\n'
+            b'Your message wasn\'t delivered to rkgokul19365@gmail.cm because the domain gmail.cm couldn\'t be found.\r\n'
+            b'--b1\r\n'
+            b'Content-Type: message/delivery-status\r\n\r\n'
+            b'Reporting-MTA: dns; googlemail.com\r\n\r\n'
+            b'Final-Recipient: rfc822; rkgokul19365@gmail.cm\r\n'
+            b'Action: failed\r\n'
+            b'Status: 5.1.10\r\n'
+            b'Diagnostic-Code: smtp; DNS Error: returned Null MX.\r\n'
+            b'--b1--\r\n'
+        )
+        parsed = WarmupService._parse_dsn_bounce(raw_dsn)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["bounced_email"], "rkgokul19365@gmail.cm")
+        self.assertIn("Null MX", parsed["diagnostic_code"])
+
     async def test_process_bounce_dsn_updates_job_draft_and_suppression(self):
         draft_id = uuid.uuid4()
         job = EmailSendJob(
@@ -137,6 +160,27 @@ class TestPhase5Deliverability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(added[0].event_type, "bounce")
         self.assertIsInstance(added[1], EmailSuppression)
         self.assertEqual(added[1].source, "imap_dsn")
+
+    async def test_process_bounce_dsn_idempotent_when_already_bounced_and_suppressed(self):
+        mock_db = AsyncMock()
+        added = []
+        mock_db.add = MagicMock(side_effect=lambda o: added.append(o))
+
+        r_job = MagicMock(); r_job.scalar_one_or_none.return_value = None
+        r_sup = MagicMock(); r_sup.scalar_one_or_none.return_value = EmailSuppression(
+            client_id=self.client_id, email="badlead@dead-corp.com", reason="bounce"
+        )
+        mock_db.execute.side_effect = [r_job, r_sup]
+
+        ok = await WarmupService.process_bounce_dsn(
+            mock_db,
+            self.sender,
+            {"bounced_email": "badlead@dead-corp.com", "diagnostic_code": "550 5.1.1 User unknown"},
+        )
+
+        self.assertFalse(ok)
+        self.assertEqual(len(added), 0)
+        mock_db.flush.assert_not_awaited()
 
 
 if __name__ == "__main__":

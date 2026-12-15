@@ -179,7 +179,7 @@ class WarmupService:
             nonlocal rescued_count, opened_count, replied_count
             conn = None
             try:
-                conn = imaplib.IMAP4_SSL(sender.imap_host, sender.imap_port or 993, timeout=15)
+                conn = imaplib.IMAP4_SSL(sender.imap_host, sender.imap_port or 993, timeout=30)
                 conn.login(sender.imap_username or sender.smtp_username, password)
 
                 # Identify available folders
@@ -248,13 +248,26 @@ class WarmupService:
                                     if success:
                                         replied_count += 1
 
-                    # Phase 5: Scan INBOX for unread async MAILER-DAEMON / postmaster bounce DSNs
-                    for dsn_query in ('FROM "MAILER-DAEMON" UNSEEN', 'FROM "postmaster" UNSEEN'):
+                    # Phase 5: Scan INBOX for unread or recent async MAILER-DAEMON / postmaster bounce DSNs
+                    # (Include SINCE 2d ago so already-opened bounce notices are still synced cleanly)
+                    _months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+                    _since_dt = datetime.now(timezone.utc) - timedelta(days=2)
+                    _since_str = f"{_since_dt.day:02d}-{_months[_since_dt.month - 1]}-{_since_dt.year}"
+                    seen_dsn_nums = set()
+                    for dsn_query in (
+                        'FROM "MAILER-DAEMON" UNSEEN',
+                        'FROM "postmaster" UNSEEN',
+                        f'FROM "MAILER-DAEMON" SINCE {_since_str}',
+                        f'FROM "postmaster" SINCE {_since_str}',
+                    ):
                         try:
                             d_res, d_nums = conn.search(None, dsn_query)
                             if d_res == "OK" and d_nums[0]:
-                                for d_num in d_nums[0].split()[:20]:
-                                    f_res, d_data = conn.fetch(d_num, "(RFC822)")
+                                for d_num in d_nums[0].split()[-20:]:
+                                    if d_num in seen_dsn_nums:
+                                        continue
+                                    seen_dsn_nums.add(d_num)
+                                    f_res, d_data = conn.fetch(d_num, "(BODY.PEEK[])")
                                     if f_res == "OK" and d_data and isinstance(d_data[0], tuple):
                                         parsed_dsn = cls._parse_dsn_bounce(d_data[0][1])
                                         if parsed_dsn:
@@ -337,8 +350,11 @@ class WarmupService:
         for part in msg.walk():
             ptype = (part.get_content_type() or "").lower()
             try:
-                payload = part.get_payload(decode=True)
-                part_text = payload.decode("utf-8", errors="ignore") if payload else str(part.get_payload() or "")
+                if ptype in ("message/delivery-status", "message/rfc822", "text/rfc822-headers"):
+                    part_text = part.as_string()
+                else:
+                    payload = part.get_payload(decode=True)
+                    part_text = payload.decode("utf-8", errors="ignore") if payload else str(part.get_payload() or "")
             except Exception:
                 part_text = ""
 
@@ -357,13 +373,13 @@ class WarmupService:
                 m_mid = re.search(r"Message-ID\s*:\s*(<[^>]+>)", part_text, re.IGNORECASE)
                 if m_mid:
                     orig_msg_id = m_mid.group(1).strip()
-            if part_text:
+            if part_text and not part.is_multipart():
                 text_chunks.append(part_text)
 
         if not bounced_email:
             combined = "\n".join(text_chunks)
             m_fallback = re.search(
-                r"(?:failed|undeliverable|rejected|bounced).*?([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+                r"(?:failed|undeliverable|rejected|bounced|wasn't delivered|not delivered|couldn't be delivered).*?([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
                 combined,
                 re.IGNORECASE | re.DOTALL,
             )
@@ -429,6 +445,9 @@ class WarmupService:
                 EmailSuppression.email == bounced_email,
             ).limit(1)
         )).scalar_one_or_none()
+
+        if not job and existing_sup:
+            return False
 
         if not existing_sup:
             db.add(EmailSuppression(

@@ -91,6 +91,23 @@ class TestEmailVerificationService(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(out_nx["has_mx"])
         self.assertFalse(out_nx["dns_error"])
 
+    def test_lookup_mx_sync_rfc7505_null_mx_rejects_without_a_fallback(self):
+        null_mx_rr = MagicMock()
+        null_mx_rr.exchange = "."
+        mock_resolver = MagicMock()
+
+        def resolve_side_effect(domain, rtype):
+            if rtype == "MX":
+                return [null_mx_rr]
+            raise AssertionError(f"Should not fall back to {rtype} lookup when Null MX exists")
+
+        mock_resolver.resolve.side_effect = resolve_side_effect
+        with patch("app.services.email_verification_service._new_resolver", return_value=mock_resolver):
+            out = EmailVerificationService._lookup_mx_sync("gmail.cm")
+        self.assertFalse(out["has_mx"])
+        self.assertEqual(out["mx_hosts"], [])
+        self.assertFalse(out["dns_error"])
+
 
 if __name__ == "__main__":
     unittest.main()
