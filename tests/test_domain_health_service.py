@@ -181,6 +181,30 @@ class TestDomainHealthService(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.sender.is_active)
         self.assertIn("paused_until", self.sender.stats)
 
+    async def test_guardrails_respect_breach_reset_at_after_reactivation(self):
+        from datetime import datetime, timezone
+        from app.services.email_sender_service import EmailSenderService
+
+        mock_db = AsyncMock()
+        self.sender.is_active = True
+        self.sender.stats = {
+            "breach_reset_at": datetime.now(timezone.utc).isoformat(),
+        }
+        r_count = MagicMock()
+        r_count.scalar.return_value = 0  # No attempts since reactivation
+        mock_db.execute.return_value = r_count
+
+        policy = {
+            "deliverability_guardrails": {
+                "require_dns_verification": False,
+                "blacklist_check_enabled": False,
+                "auto_pause_on_breach": True,
+                "max_bounce_rate_percent": 5,
+            }
+        }
+        skip = await EmailSenderService._check_sender_guardrails(self.sender, policy, mock_db)
+        self.assertIsNone(skip)
+
 
 if __name__ == "__main__":
     unittest.main()

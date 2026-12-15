@@ -259,9 +259,15 @@ async def reactivate_sender(
     user: ServiceUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Re-activate a sender that was auto-disabled due to an SMTP auth failure."""
+    """Re-activate a sender that was auto-disabled due to an SMTP auth failure or breach cooldown."""
     sender = await _get_sender(db, sender_id, user.client_id)
     sender.is_active = True
+    sender.consecutive_errors = 0
+    new_stats = dict(sender.stats or {})
+    new_stats.pop("paused_until", None)
+    new_stats.pop("paused_reason", None)
+    new_stats["breach_reset_at"] = datetime.now(timezone.utc).isoformat()
+    sender.stats = new_stats
     await db.flush()
     logger.info(f"Sender {sender.email} reactivated by client {str(user.client_id)[:8]}")
     return {"status": "reactivated", "sender_id": str(sender_id), "email": sender.email}

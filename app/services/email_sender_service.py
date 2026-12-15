@@ -411,6 +411,16 @@ class EmailSenderService:
                 max_complaint = guardrails.get("max_complaint_rate_percent", 0.1)
                 cooldown_hours = guardrails.get("cooldown_hours", 24)
                 window_start = now - timedelta(hours=24)
+                breach_reset_str = stats.get("breach_reset_at")
+                if breach_reset_str:
+                    try:
+                        reset_dt = datetime.fromisoformat(breach_reset_str.replace("Z", "+00:00"))
+                        if reset_dt.tzinfo is None:
+                            reset_dt = reset_dt.replace(tzinfo=timezone.utc)
+                        if reset_dt > window_start:
+                            window_start = reset_dt
+                    except Exception:
+                        pass
 
                 # Need at least 10 sends in window for a meaningful rate
                 total_attempted = (await db.execute(
