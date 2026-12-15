@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GTMR Email Service — Control Center</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">✉</div>
+        <div>
+          <div class="brand-title">GTMR Email</div>
+          <div class="brand-sub">Microservice UI</div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" id="nav-tabs">
+        <button class="nav-btn active" data-tab="overview">
+          <span class="nav-icon">📊</span> Overview &amp; Stats
+        </button>
+        <button class="nav-btn" data-tab="emails">
+          <span class="nav-icon">✉️</span> Emails &amp; AI Gen
+        </button>
+        <button class="nav-btn" data-tab="senders">
+          <span class="nav-icon">📮</span> Senders &amp; Rotation
+        </button>
+        <button class="nav-btn" data-tab="warmup">
+          <span class="nav-icon">🔥</span> Warmup (P2P)
+        </button>
+        <button class="nav-btn" data-tab="templates">
+          <span class="nav-icon">📝</span> Templates
+        </button>
+        <button class="nav-btn" data-tab="documents">
+          <span class="nav-icon">📎</span> Documents
+        </button>
+        <button class="nav-btn" data-tab="policy">
+          <span class="nav-icon">🛡️</span> Policy &amp; Guardrails
+        </button>
+        <button class="nav-btn" data-tab="queues">
+          <span class="nav-icon">⚙️</span> Queues &amp; Jobs
+        </button>
+        <button class="nav-btn" data-tab="tracking">
+          <span class="nav-icon">📡</span> Tracking Tester
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="health-pill" class="health-pill offline">
+          <span class="dot"></span>
+          <span id="health-text">Checking API...</span>
+        </div>
+        <a id="swagger-link" href="http://localhost:8001/docs" target="_blank" class="swagger-link">
+          Open Swagger /docs ↗
+        </a>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <!-- Top Connection & Context Bar -->
+      <header class="topbar">
+        <div class="topbar-fields">
+          <label class="field-inline">
+            <span>API URL</span>
+            <input id="cfg-base-url" type="text" autocomplete="off" placeholder="http://localhost:8001" />
+          </label>
+          <label class="field-inline">
+            <span>Project ID</span>
+            <input id="cfg-project-id" type="text" autocomplete="off" placeholder="Optional campaign UUID" />
+          </label>
+        </div>
+        <div class="topbar-actions">
+          <span id="auth-user-pill" class="auth-user-pill hidden"></span>
+          <button id="btn-save-cfg" class="btn btn-sm">Save Context</button>
+          <button id="btn-open-auth" class="btn btn-primary btn-sm">Sign In / Register</button>
+          <button id="btn-logout" class="btn btn-danger btn-sm hidden">Logout</button>
+          <button id="btn-refresh-tab" class="btn btn-ghost btn-sm" title="Refresh active tab">↻ Refresh</button>
+        </div>
+      </header>
+
+      <div id="jwt-banner" class="jwt-banner hidden"></div>
+
+      <!-- Auth Screen (shown when signed out) -->
+      <section id="auth-screen" class="auth-screen hidden">
+        <div class="auth-card">
+          <div class="auth-header">
+            <h2>GTMR Email Service</h2>
+            <p>Sign in or create an account to manage senders, spam guardrails, and send tests.</p>
+          </div>
+
+          <div class="auth-tabs">
+            <button type="button" id="auth-tab-login" class="auth-tab-btn active">Sign In</button>
+            <button type="button" id="auth-tab-register" class="auth-tab-btn">Create Account</button>
+          </div>
+
+          <form id="auth-login-form" class="auth-form">
+            <div class="form-group">
+              <label for="login-email">Email</label>
+              <input id="login-email" type="email" autocomplete="email" required placeholder="you@example.com" />
+            </div>
+            <div class="form-group">
+              <label for="login-password">Password</label>
+              <input id="login-password" type="password" autocomplete="current-password" required placeholder="Enter your password" />
+            </div>
+            <button type="submit" class="btn btn-primary">Sign In</button>
+          </form>
+
+          <form id="auth-register-form" class="auth-form hidden">
+            <div class="form-group">
+              <label for="reg-name">Name (Optional)</label>
+              <input id="reg-name" type="text" autocomplete="name" placeholder="Gokul" />
+            </div>
+            <div class="form-group">
+              <label for="reg-email">Email</label>
+              <input id="reg-email" type="email" autocomplete="email" required placeholder="you@example.com" />
+            </div>
+            <div class="form-group">
+              <label for="reg-password">Password (min 6 chars)</label>
+              <input id="reg-password" type="password" autocomplete="new-password" minlength="6" required placeholder="Create a password" />
+            </div>
+            <button type="submit" class="btn btn-primary">Create Account</button>
+          </form>
+
+          <details class="auth-ext-jwt">
+            <summary>Advanced: Paste External GTMR JWT Token</summary>
+            <form id="auth-jwt-form" class="auth-form" style="margin-top: 10px;">
+              <div class="form-group">
+                <label for="ext-jwt-input">Bearer JWT (HS256)</label>
+                <input id="ext-jwt-input" type="text" autocomplete="off" placeholder="eyJhbGciOi..." />
+              </div>
+              <button type="submit" class="btn btn-sm">Use JWT Token</button>
+            </form>
+          </details>
+        </div>
+      </section>
+
+      <!-- Active Tab Content -->
+      <main id="tab-content" class="tab-content"></main>
+    </div>
+  </div>
+
+  <!-- Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Details</h3>
+        <button id="modal-close" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toasts -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

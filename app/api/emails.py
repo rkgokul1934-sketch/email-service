@@ -44,6 +44,16 @@ class EmailEditRequest(BaseModel):
 class EmailStatusRequest(BaseModel):
     status: str
 
+class SpamCheckRequest(BaseModel):
+    subject: str
+    body: str
+    email_type: str = "cold_outreach"
+    project_id: Optional[str] = None
+
+class VerifyRecipientRequest(BaseModel):
+    email: str
+    project_id: Optional[str] = None
+
 class EmailDraftResponse(BaseModel):
     id: UUID
     project_id: UUID
@@ -351,6 +361,72 @@ async def update_status(
         return EmailDraftResponse.model_validate(draft)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+@router.post("/spam-check", summary="Analyze arbitrary subject/body for spam signals")
+async def check_spam_payload(
+    req: SpamCheckRequest,
+    user: ServiceUser = Depends(get_current_user),
+):
+    from app.api.policy import get_effective_policy
+    from app.services.email_sender_service import EmailSenderService
+    from app.services.spam_checker_service import SpamCheckerService
+
+    policy = await get_effective_policy(str(user.client_id), req.project_id)
+    html_body = EmailSenderService._wrap_in_html(req.body or "")
+    return SpamCheckerService.analyze_email(
+        subject=req.subject,
+        body=req.body,
+        html_body=html_body,
+        policy=policy,
+        email_type=req.email_type,
+    )
+
+
+@router.post("/verify-recipient", summary="Verify recipient email syntax, disposable/role status, and MX records")
+async def verify_recipient_email(
+    req: VerifyRecipientRequest,
+    user: ServiceUser = Depends(get_current_user),
+):
+    from app.api.policy import get_effective_policy
+    from app.services.email_verification_service import EmailVerificationService
+
+    policy = await get_effective_policy(str(user.client_id), req.project_id)
+    try:
+        r = await _get_redis()
+    except Exception:
+        r = None
+    return await EmailVerificationService.verify_email(
+        req.email, policy=policy, redis_client=r
+    )
+
+
+@router.post("/{email_id}/spam-check", summary="Run pre-send spam check on an existing email draft")
+async def check_draft_spam(
+    email_id: UUID,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.api.policy import get_effective_policy
+    from app.services.email_sender_service import EmailSenderService
+    from app.services.spam_checker_service import SpamCheckerService
+
+    draft = await EmailService.get_email(db, email_id, user.client_id)
+    if not draft:
+        raise HTTPException(404, "Email draft not found")
+
+    policy = await get_effective_policy(
+        str(user.client_id),
+        str(draft.project_id) if draft.project_id else None,
+    )
+    html_body = EmailSenderService._wrap_in_html(draft.body or "")
+    return SpamCheckerService.analyze_email(
+        subject=draft.subject or "",
+        body=draft.body or "",
+        html_body=html_body,
+        policy=policy,
+        email_type=draft.email_type or "cold_outreach",
+    )
 
 
 @auto_bill_ai_tokens("email_ai")

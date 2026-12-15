@@ -15,6 +15,10 @@ from app.services.email_sender_service import EmailSenderService
 
 # Import models to register with SQLAlchemy
 import app.models  # noqa: F401
+from app.database import IS_SQLITE, _adapt_models_for_sqlite
+
+if IS_SQLITE:
+    _adapt_models_for_sqlite()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -60,24 +64,44 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Warmup service start failed: {e}")
 
+    # Auto-start domain health & DNSBL blacklist scanner
+    try:
+        from app.services.domain_health_service import DomainHealthService
+        await DomainHealthService.start()
+        logger.info("DomainHealthService auto-started")
+    except Exception as e:
+        logger.warning(f"DomainHealthService start failed: {e}")
+
     # Idempotently verify and update identity_map table on startup
     try:
-        from app.database import engine
+        from app.database import engine, IS_SQLITE
         from sqlalchemy import text
         async with engine.begin() as conn:
-            await conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS identity_map (
-                    tracking_id VARCHAR(128) PRIMARY KEY,
-                    project_id  VARCHAR(128) NOT NULL DEFAULT '',
-                    client_id   VARCHAR(128) NOT NULL DEFAULT '',
-                    created_at  BIGINT       NOT NULL DEFAULT 0
-                );
-                ALTER TABLE identity_map ADD COLUMN IF NOT EXISTS project_id VARCHAR(128) NOT NULL DEFAULT '';
-                ALTER TABLE identity_map ADD COLUMN IF NOT EXISTS client_id VARCHAR(128) NOT NULL DEFAULT '';
-                ALTER TABLE identity_map ADD COLUMN IF NOT EXISTS created_at BIGINT NOT NULL DEFAULT 0;
-                CREATE INDEX IF NOT EXISTS idx_identity_project ON identity_map (project_id);
-                CREATE INDEX IF NOT EXISTS idx_identity_client  ON identity_map (client_id);
-            """))
+            if IS_SQLITE:
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS identity_map (
+                        tracking_id VARCHAR(128) PRIMARY KEY,
+                        project_id  VARCHAR(128) NOT NULL DEFAULT '',
+                        client_id   VARCHAR(128) NOT NULL DEFAULT '',
+                        created_at  BIGINT       NOT NULL DEFAULT 0
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_identity_project ON identity_map (project_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_identity_client ON identity_map (client_id)"))
+            else:
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS identity_map (
+                        tracking_id VARCHAR(128) PRIMARY KEY,
+                        project_id  VARCHAR(128) NOT NULL DEFAULT '',
+                        client_id   VARCHAR(128) NOT NULL DEFAULT '',
+                        created_at  BIGINT       NOT NULL DEFAULT 0
+                    );
+                    ALTER TABLE identity_map ADD COLUMN IF NOT EXISTS project_id VARCHAR(128) NOT NULL DEFAULT '';
+                    ALTER TABLE identity_map ADD COLUMN IF NOT EXISTS client_id VARCHAR(128) NOT NULL DEFAULT '';
+                    ALTER TABLE identity_map ADD COLUMN IF NOT EXISTS created_at BIGINT NOT NULL DEFAULT 0;
+                    CREATE INDEX IF NOT EXISTS idx_identity_project ON identity_map (project_id);
+                    CREATE INDEX IF NOT EXISTS idx_identity_client  ON identity_map (client_id);
+                """))
             logger.info("identity_map schema verified and updated")
     except Exception as e:
         logger.warning(f"identity_map migration warning: {e}")
@@ -85,6 +109,11 @@ async def lifespan(app: FastAPI):
     yield
 
     # Shutdown
+    try:
+        from app.services.domain_health_service import DomainHealthService
+        await DomainHealthService.stop()
+    except Exception:
+        pass
     try:
         from app.services.warmup_service import WarmupService
         await WarmupService.stop()
@@ -124,6 +153,7 @@ app.add_middleware(
 
 # Register routes
 from app.api.health import router as health_router
+from app.api.auth import router as auth_router
 from app.api.emails import router as emails_router
 from app.api.senders import router as senders_router
 from app.api.policy import router as policy_router
@@ -137,6 +167,7 @@ from app.api.tracking import router as tracking_router
 from fastapi import APIRouter
 api_router = APIRouter(prefix="/api/v1/email-service")
 api_router.include_router(health_router)
+api_router.include_router(auth_router)
 api_router.include_router(emails_router)
 api_router.include_router(senders_router)
 api_router.include_router(policy_router)

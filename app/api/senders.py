@@ -547,63 +547,22 @@ async def verify_dns(
     user: ServiceUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Check SPF, DKIM, and DMARC DNS records for the sender's domain."""
-    import dns.resolver
+    """Check SPF, DKIM, DMARC, MX, and DNSBL blacklists for the sender's domain and record a DomainHealthSnapshot."""
+    from app.services.domain_health_service import DomainHealthService
     sender = await _get_sender(db, sender_id, user.client_id)
-    domain = sender.email.split("@")[-1]
-    records = {}
+    return await DomainHealthService.check_sender_domain(db, sender, save_snapshot=True)
 
-    # SPF
-    try:
-        answers = dns.resolver.resolve(domain, "TXT")
-        spf = [str(r) for r in answers if "v=spf1" in str(r)]
-        records["spf"] = {"found": bool(spf), "value": spf[0] if spf else None}
-    except Exception:
-        records["spf"] = {"found": False, "value": None}
 
-    # DMARC
-    try:
-        answers = dns.resolver.resolve(f"_dmarc.{domain}", "TXT")
-        dmarc = [str(r) for r in answers if "v=DMARC1" in str(r)]
-        records["dmarc"] = {"found": bool(dmarc), "value": dmarc[0] if dmarc else None}
-    except Exception:
-        records["dmarc"] = {"found": False, "value": None}
-
-    # DKIM (check common selectors)
-    dkim_found = False
-    for selector in ["google", "default", "selector1", "selector2", "k1"]:
-        try:
-            answers = dns.resolver.resolve(f"{selector}._domainkey.{domain}", "TXT")
-            if answers:
-                records["dkim"] = {"found": True, "selector": selector, "value": str(answers[0])[:100]}
-                dkim_found = True
-                break
-        except Exception:
-            continue
-    if not dkim_found:
-        records["dkim"] = {"found": False, "selector": None, "value": None}
-
-    # MX
-    try:
-        answers = dns.resolver.resolve(domain, "MX")
-        mx_list = [str(r.exchange).rstrip('.') for r in answers]
-        records["mx"] = {"found": bool(mx_list), "servers": mx_list[:5]}
-    except Exception:
-        records["mx"] = {"found": False, "servers": []}
-
-    # Update sender
-    all_passed = records["spf"]["found"] and records["dmarc"]["found"]
-    sender.dns_records = records
-    if all_passed:
-        sender.is_verified = True
-    await db.flush()
-
-    return {
-        "domain": domain,
-        "records": records,
-        "is_verified": all_passed,
-        "summary": f"{'✅' if records['spf']['found'] else '❌'} SPF | {'✅' if records['dkim']['found'] else '⚠️'} DKIM | {'✅' if records['dmarc']['found'] else '❌'} DMARC | {'✅' if records['mx']['found'] else '❌'} MX",
-    }
+@router.post("/{sender_id}/check-health")
+async def check_sender_health(
+    sender_id: UUID,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run full DNS, DNSBL blacklist, and 24h delivery health check for a sender."""
+    from app.services.domain_health_service import DomainHealthService
+    sender = await _get_sender(db, sender_id, user.client_id)
+    return await DomainHealthService.check_sender_domain(db, sender, save_snapshot=True)
 
 
 # ── Warmup ──
@@ -781,6 +740,7 @@ async def get_warmup_stats(
         "total_warmup_sent": total_warmup_sent,
         "total_replies": total_replies,
         "health_score": getattr(sender, "health_score", 100),
+        "inbox_placement_rate": (sender.stats or {}).get("inbox_placement_rate"),
         "schedule": schedule,
     }
 
@@ -997,6 +957,7 @@ def _to_dict(s: SenderIdentity) -> dict:
         "is_active": s.is_active,
         "daily_limit": s.daily_limit,
         "health_score": getattr(s, 'health_score', 100),
+        "inbox_placement_rate": stats.get("inbox_placement_rate"),
         "last_used_at": s.last_used_at.isoformat() if getattr(s, 'last_used_at', None) else None,
         "hourly_limit": sending_config.get("hourly_limit"),
         "min_delay_seconds": sending_config.get("min_delay_seconds"),

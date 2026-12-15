@@ -321,9 +321,66 @@ class EmailService:
 
         # Version and email_type determined at start
 
-        # 6. Store draft (clean body preserved; link rewriting & pixel injected authoritatively at SMTP dispatch)
+        # 6. Pre-send Spam Linter check at generation time (with 1 auto-rewrite if flagged)
+        from app.services.spam_checker_service import SpamCheckerService
+        gen_policy = {}
+        try:
+            from app.api.policy import get_effective_policy
+            gen_policy = await get_effective_policy(str(client_id), project_id=str(project_id))
+        except Exception:
+            gen_policy = {}
+
+        subj_candidate = email_data.get("subject", "No subject generated")
+        body_candidate = email_data.get("body", "No body generated")
+        spam_res = SpamCheckerService.analyze_email(
+            subject=subj_candidate,
+            body=body_candidate,
+            policy=gen_policy,
+            email_type=email_type,
+        )
+
+        if not spam_res["passed"] and bedrock_ai.is_configured:
+            feedback = "; ".join((spam_res.get("blocking_reasons") or []) + (spam_res.get("warnings") or []))
+            retry_prompt = (
+                f"{custom_prompt}\n" if custom_prompt else ""
+            ) + f"STRICT ANTI-SPAM REWRITE: Fix these spam issues without promotional words or fake Re:/Fwd:: {feedback}"
+            try:
+                retry_data = await bedrock_ai.generate_outreach_email(
+                    soul=soul,
+                    lead_data=lead_data,
+                    lead_summary=lead_summary,
+                    website_content=website_content,
+                    prior_emails=prior_emails,
+                    activity_notes=activity_notes,
+                    email_type=email_type,
+                    tone=chosen_tpl.tone if chosen_tpl is not None and chosen_tpl.tone else tone,
+                    custom_prompt=retry_prompt,
+                    pipeline_stage=str(pipeline_stage),
+                    sender_name=sender_name,
+                    sender_company=sender_company,
+                    sender_email=sender_email,
+                    sender_title=sender_title,
+                    template_subject=resolved_subject if chosen_tpl is not None else "",
+                    template_body=resolved_body if chosen_tpl is not None else "",
+                )
+                if retry_data and retry_data.get("body"):
+                    retry_spam = SpamCheckerService.analyze_email(
+                        subject=retry_data.get("subject", subj_candidate),
+                        body=retry_data.get("body", body_candidate),
+                        policy=gen_policy,
+                        email_type=email_type,
+                    )
+                    if retry_spam["spam_score"] <= spam_res["spam_score"]:
+                        email_data = retry_data
+                        spam_res = retry_spam
+                        subj_candidate = email_data.get("subject", subj_candidate)
+                        body_candidate = email_data.get("body", body_candidate)
+            except Exception as _retry_err:
+                logger.warning(f"Spam-rewrite retry failed (non-fatal): {_retry_err}")
+
+        # 7. Store draft (clean body preserved; link rewriting & pixel injected authoritatively at SMTP dispatch)
         draft_tracking_id = uuid.uuid4()
-        raw_body = email_data.get("body", "No body generated")
+        raw_body = body_candidate
 
         draft = EmailDraft(
             project_id=project_id,
@@ -331,7 +388,7 @@ class EmailService:
             client_id=client_id,
             version=next_version,
             email_type=email_type,
-            subject=email_data.get("subject", "No subject generated"),
+            subject=subj_candidate,
             body=raw_body,
             tone=email_data.get("tone_used", tone),
             prompt=custom_prompt or None,
@@ -350,6 +407,10 @@ class EmailService:
                 "confidence_score": email_data.get("confidence_score", 0),
                 "template_name": template_name,
                 "tracking_id": str(draft_tracking_id),
+                "spam_score": spam_res["spam_score"],
+                "spam_risk_level": spam_res["risk_level"],
+                "spam_passed": spam_res["passed"],
+                "spam_warnings": spam_res["warnings"],
             },
             status="draft",
             created_by=user_id,
@@ -1008,6 +1069,17 @@ class EmailService:
         clean_body = body.strip().lower()
         if clean_body in ("no body generated", "no body", "full email body here"):
             return False, f"Body contains placeholder: '{body}'"
+
+        import re as _re
+        # Guard against unresolved template/personalization placeholders (skip valid [Label](url) markdown links)
+        stripped_for_placeholders = _re.sub(r"\[[^\]]+\]\(https?://[^\)]+\)", "", f"{subject}\n{body}")
+        placeholder_match = _re.search(
+            r"(\{\{[^}]+\}\}|\{\[ai:[^\]]+\]\}|\[(?:your|first|last|full|company|lead|sender|insert)[^\]]*\])",
+            stripped_for_placeholders,
+            flags=_re.IGNORECASE,
+        )
+        if placeholder_match:
+            return False, f"Unresolved personalization placeholder detected: '{placeholder_match.group(0)}'"
             
         # Check for greeting/salutation at the start
         lines = [line.strip() for line in body.splitlines() if line.strip()]

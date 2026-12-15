@@ -69,7 +69,8 @@ class EmailQueueService:
     @classmethod
     async def get_redis(cls) -> aioredis.Redis:
         if cls._redis is None:
-            cls._redis = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            from app.core.local_redis import create_redis_client
+            cls._redis = create_redis_client(settings.REDIS_URL)
         return cls._redis
 
     # ─── Queue Operations ──────────────────────────────
@@ -239,13 +240,25 @@ class EmailQueueService:
         record_id = record.get("id", "")
         config = DEFAULT_CONFIG
 
-        # ── Pre-condition 1: Lead has email ──
+        # ── Pre-condition 1: Lead has valid, deliverable email ──
         lead_email = (
             data.get("email") or data.get("contact_email") or
             data.get("Email") or data.get("email_address") or ""
         )
         if not lead_email or "@" not in str(lead_email):
             return None  # No email → skip silently
+
+        from app.api.policy import get_effective_policy
+        from app.services.email_verification_service import EmailVerificationService
+        policy = await get_effective_policy(client_id, project_id)
+        verify_res = await EmailVerificationService.verify_email(
+            str(lead_email), policy=policy, redis_client=r
+        )
+        if not verify_res["valid"]:
+            logger.info(
+                f"🚫 Lead {record_id[:8]} skipped ({lead_email}): {verify_res['reason']}"
+            )
+            return None
 
         # ── Pre-condition 2: Lead has been crawled ──
         fc = data.get("_firecrawl", {})
@@ -559,6 +572,76 @@ class EmailQueueService:
                 }
                 return False
 
+            # Phase 1: Pre-send spam linter check (on rendered HTML so markdown links are counted)
+            from app.services.spam_checker_service import SpamCheckerService
+            from app.services.email_sender_service import EmailSenderService
+            rendered_html = EmailSenderService._wrap_in_html(draft.body or "")
+            spam_res = SpamCheckerService.analyze_email(
+                subject=draft.subject or "",
+                body=draft.body or "",
+                html_body=rendered_html,
+                policy=policy,
+                email_type=draft.email_type or "cold_outreach",
+            )
+            ai_meta = {
+                **ai_meta,
+                "spam_score": spam_res["spam_score"],
+                "spam_risk_level": spam_res["risk_level"],
+                "spam_warnings": spam_res["warnings"],
+            }
+            draft.ai_metadata = ai_meta
+
+            if not spam_res["passed"]:
+                regen_count = int(ai_meta.get("auto_regen_count", 0))
+                max_regen = int(auto_config.get("max_auto_regen", 2))
+                fail_reason = "; ".join(spam_res["blocking_reasons"])
+
+                if allow_regen and regen_count < max_regen:
+                    logger.info(
+                        f"🛡️ Draft for record={str(draft.record_id)[:8]} failed spam check "
+                        f"(score={spam_res['spam_score']}) — auto-regenerating (attempt {regen_count + 1}/{max_regen})"
+                    )
+                    _project_id = draft.project_id
+                    _record_id = draft.record_id
+                    _email_type = draft.email_type
+                    _tone = draft.tone or DEFAULT_CONFIG["default_tone"]
+                    try:
+                        await db.delete(draft)
+                        await db.flush()
+                        _token = await gtmr_client.get_service_token(client_id)
+                        new_result = await EmailService.generate_email(
+                            db=db,
+                            project_id=_project_id,
+                            client_id=uuid.UUID(client_id),
+                            record_id=_record_id,
+                            user_id=None,
+                            token=_token,
+                            email_type=_email_type,
+                            tone=_tone,
+                        )
+                        new_draft = new_result["email"]
+                        new_draft.ai_metadata = {
+                            **(new_draft.ai_metadata or {}),
+                            "auto_regen_count": regen_count + 1,
+                        }
+                        return await cls._try_auto_approve(
+                            db, new_draft, client_id, project_id, allow_regen=True
+                        )
+                    except Exception as regen_err:
+                        logger.warning(f"Spam-check auto-regen failed: {regen_err}. Preserving draft.")
+                        await db.rollback()
+                        return False
+
+                draft.status = "rejected"
+                draft.ai_metadata = {
+                    **ai_meta,
+                    "auto_approve_failed_reason": f"Spam check failed: {fail_reason}",
+                    "approval_review": {
+                        "reasoning": f"Pre-send spam check failed (score {spam_res['spam_score']}): {fail_reason}."
+                    },
+                }
+                return False
+
             # Check data completeness
             ctx = draft.context_snapshot or {}
             if auto_config.get("require_lead_summary", True) and not ctx.get("had_lead_summary"):
@@ -626,6 +709,9 @@ class EmailQueueService:
         Only targets drafts that have an explicit confidence_score in ai_metadata
         (drafts with no score — e.g. from before auto-approve was enabled — are left untouched).
         """
+        from app.database import IS_SQLITE
+        if IS_SQLITE:
+            return []
         from sqlalchemy import text
         async with AsyncSessionFactory() as db:
             result = await db.execute(
@@ -800,6 +886,9 @@ class EmailQueueService:
         Only targets 'draft' status (not 'approved' — those are ready to send).
         Returns count of drafts rejected.
         """
+        from app.database import IS_SQLITE
+        if IS_SQLITE:
+            return 0
         from sqlalchemy import text
         cutoff = datetime.now(timezone.utc) - timedelta(days=stale_after_days)
         rejected = 0
@@ -849,6 +938,9 @@ class EmailQueueService:
         and leaves the draft deferred. When midnight resets the counter, it approves
         the next batch up to the campaign limit and enqueues send jobs.
         """
+        from app.database import IS_SQLITE
+        if IS_SQLITE:
+            return 0
         import uuid
         from sqlalchemy import text
         approved_count = 0

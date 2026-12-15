@@ -62,7 +62,8 @@ class EmailSenderService:
             except Exception:
                 cls._redis = None
         if cls._redis is None:
-            cls._redis = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            from app.core.local_redis import create_redis_client
+            cls._redis = create_redis_client(settings.REDIS_URL)
         return cls._redis
 
     # ─── Policy ───────────────────────────────────────
@@ -86,8 +87,39 @@ class EmailSenderService:
 
     # ─── Sending Window ──────────────────────────────
 
+    _COUNTRY_TIMEZONE_MAP = {
+        "us": "America/New_York", "usa": "America/New_York", "united states": "America/New_York",
+        "ca": "America/Toronto", "canada": "America/Toronto",
+        "uk": "Europe/London", "gb": "Europe/London", "united kingdom": "Europe/London",
+        "in": "Asia/Kolkata", "india": "Asia/Kolkata",
+        "de": "Europe/Berlin", "germany": "Europe/Berlin",
+        "fr": "Europe/Paris", "france": "Europe/Paris",
+        "nl": "Europe/Amsterdam", "netherlands": "Europe/Amsterdam",
+        "au": "Australia/Sydney", "australia": "Australia/Sydney",
+        "sg": "Asia/Singapore", "singapore": "Asia/Singapore",
+        "ae": "Asia/Dubai", "uae": "Asia/Dubai",
+        "jp": "Asia/Tokyo", "japan": "Asia/Tokyo",
+    }
+
+    @classmethod
+    def _resolve_recipient_timezone(cls, lead_data: dict, fallback_tz: str = "Asia/Kolkata") -> str:
+        """Resolve recipient business timezone from lead fields (timezone/country) with safe fallback."""
+        if not isinstance(lead_data, dict):
+            return fallback_tz
+        import pytz
+        for key in ("timezone", "tz", "time_zone"):
+            candidate = str(lead_data.get(key) or "").strip()
+            if candidate:
+                try:
+                    pytz.timezone(candidate)
+                    return candidate
+                except Exception:
+                    pass
+        country = str(lead_data.get("country") or lead_data.get("country_code") or "").strip().lower()
+        return cls._COUNTRY_TIMEZONE_MAP.get(country, fallback_tz)
+
     @staticmethod
-    def _is_within_sending_window(policy: dict) -> bool:
+    def _is_within_sending_window(policy: dict, tz_override: Optional[str] = None) -> bool:
         """Check if current time is within the configured sending window.
         Handles both legacy flat 'sending_window' and UI 'sending_windows' formats.
         """
@@ -118,7 +150,7 @@ class EmailSenderService:
             end_hour = sw.get("end_hour", 18)
 
         # Timezone
-        tz_name = sw.get("timezone", "Asia/Kolkata")
+        tz_name = tz_override or sw.get("timezone", "Asia/Kolkata")
         try:
             import pytz
             tz = pytz.timezone(tz_name)
@@ -265,44 +297,25 @@ class EmailSenderService:
     # ─── Content Rules ───────────────────────────────
 
     @staticmethod
-    def _check_content_rules(draft, policy: dict) -> Optional[str]:
-        """Gap 10: Enforce content_rules policy before sending.
+    def _check_content_rules(draft, policy: dict, html_body: Optional[str] = None) -> Optional[str]:
+        """Gap 10 + Phase 1: Enforce content_rules and pre-send spam checks on rendered HTML.
         Returns a rejection reason string, or None if the draft passes.
         """
-        rules = (policy or {}).get("content_rules", {})
-        if not rules:
-            return None
+        from app.services.spam_checker_service import SpamCheckerService
 
         body = draft.body or ""
         subject = draft.subject or ""
-        combined_lower = (subject + " " + body).lower()
+        rendered_html = html_body if html_body is not None else EmailSenderService._wrap_in_html(body)
 
-        # Max links
-        max_links = rules.get("max_links_per_email", 0)
-        if max_links and max_links > 0:
-            link_count = body.lower().count("<a ")
-            if link_count > max_links:
-                return f"Content rule: too many links ({link_count} > {max_links})"
-
-        # Max images
-        max_imgs = rules.get("max_image_count", 0)
-        if max_imgs and max_imgs > 0:
-            img_count = body.lower().count("<img")
-            if img_count > max_imgs:
-                return f"Content rule: too many images ({img_count} > {max_imgs})"
-
-        # Forbidden words
-        forbidden = rules.get("forbidden_words", [])
-        if isinstance(forbidden, str):
-            forbidden = [w.strip() for w in forbidden.split(",") if w.strip()]
-        for word in forbidden:
-            if word and word.lower() in combined_lower:
-                return f"Content rule: forbidden word detected — '{word}'"
-
-        # Require unsubscribe link
-        if rules.get("require_unsubscribe"):
-            if "unsubscribe" not in combined_lower:
-                return "Content rule: email must contain an unsubscribe link"
+        result = SpamCheckerService.analyze_email(
+            subject=subject,
+            body=body,
+            html_body=rendered_html,
+            policy=policy,
+            email_type=getattr(draft, "email_type", "cold_outreach") or "cold_outreach",
+        )
+        if not result["passed"] and result["blocking_reasons"]:
+            return result["blocking_reasons"][0]
 
         return None
 
@@ -440,6 +453,41 @@ class EmailSenderService:
                             f"exceeded {max_bounce}% threshold"
                         )
 
+                    # Phase 3: Complaint-rate breach check
+                    from app.models.email_tracking_event import EmailTrackingEvent
+                    complaint_count = (await db.execute(
+                        select(func.count())
+                        .select_from(EmailTrackingEvent)
+                        .join(EmailSendJob, EmailTrackingEvent.send_job_id == EmailSendJob.id)
+                        .where(
+                            EmailSendJob.sender_id == sender.id,
+                            EmailTrackingEvent.event_type == "complaint",
+                            EmailTrackingEvent.created_at >= window_start,
+                        )
+                    )).scalar() or 0
+
+                    complaint_rate = (complaint_count / total_attempted) * 100
+                    if complaint_rate > max_complaint:
+                        paused_until = now + timedelta(hours=cooldown_hours)
+                        new_stats = dict(sender.stats or {})
+                        new_stats["paused_until"] = paused_until.isoformat()
+                        new_stats["paused_reason"] = (
+                            f"Complaint rate {complaint_rate:.2f}% exceeded {max_complaint}% "
+                            f"(24h window: {complaint_count}/{total_attempted} complaints)"
+                        )
+                        sender.stats = new_stats
+                        sender.is_active = False
+                        await db.flush()
+                        logger.warning(
+                            f"🛑 Sender {sender.email} auto-paused: "
+                            f"complaint rate {complaint_rate:.2f}% > {max_complaint}% "
+                            f"(cooldown: {cooldown_hours}h)"
+                        )
+                        return (
+                            f"Sender paused: complaint rate {complaint_rate:.2f}% "
+                            f"exceeded {max_complaint}% threshold"
+                        )
+
             except Exception as e:
                 logger.warning(
                     f"Bounce rate guardrail check error for {sender.email} (non-fatal): {e}"
@@ -450,7 +498,7 @@ class EmailSenderService:
     # ─── Send-Time Optimization ──────────────────────
 
     @staticmethod
-    def _is_within_preferred_time(sto: dict) -> bool:
+    def _is_within_preferred_time(sto: dict, tz_override: Optional[str] = None) -> bool:
         """Gap 11: Check if current time is within STO preferred hours and days.
         Returns True if STO is not configured or if current time matches preferences.
         If preferred_hours have passed today, returns False (scanner will retry next cycle).
@@ -464,7 +512,7 @@ class EmailSenderService:
             return True
 
         try:
-            tz_name = sto.get("default_timezone", "Asia/Kolkata")
+            tz_name = tz_override or sto.get("default_timezone", "Asia/Kolkata")
             tz = pytz.timezone(tz_name)
             now = datetime.now(tz)
         except Exception:
@@ -661,10 +709,78 @@ class EmailSenderService:
             return await loop.run_in_executor(None, _read_local)
 
 
+    @staticmethod
+    def _build_unsubscribe_url(sender, tracking_config: dict, tracking_id: str) -> str:
+        """Build the /t/u/{tracking_id} one-click unsubscribe URL."""
+        tracking_base = (
+            getattr(sender, "tracking_domain", None)
+            or (tracking_config or {}).get("tracking_domain")
+            or settings.BASE_URL
+            or settings.GTMR_API_URL
+        ).rstrip("/")
+        base_no_api = tracking_base.replace("/api/v1", "").rstrip("/")
+        return f"{base_no_api}/api/v1/email-service/t/u/{tracking_id}"
+
+    @staticmethod
+    def _inject_unsubscribe_footer(html_body: str, plain_body: str, unsub_url: str) -> tuple[str, str]:
+        """Append a clean unsubscribe footer if one is not already present."""
+        if not unsub_url:
+            return html_body, plain_body
+
+        new_html = html_body or ""
+        new_plain = plain_body or ""
+
+        if "unsubscribe" not in new_html.lower():
+            footer_html = (
+                '<p style="margin-top: 24px; padding-top: 12px; border-top: 1px solid #e2e8f0; '
+                'font-size: 12px; color: #64748b;">'
+                f'If you prefer not to receive these emails, you can '
+                f'<a href="{unsub_url}" style="color: #64748b; text-decoration: underline;">unsubscribe</a>.'
+                '</p>'
+            )
+            pixel_match = re.search(
+                r'<img[^>]+src=["\'][^"\']*(?:/t/o/|/t/px/)[^"\']*["\'][^>]*\/?>',
+                new_html,
+                flags=re.IGNORECASE,
+            )
+            if pixel_match:
+                idx = pixel_match.start()
+                new_html = new_html[:idx] + footer_html + new_html[idx:]
+            elif "</body>" in new_html:
+                new_html = new_html.replace("</body>", f"{footer_html}</body>")
+            else:
+                new_html = new_html + footer_html
+
+        if new_plain and "unsubscribe" not in new_plain.lower():
+            new_plain = f"{new_plain.rstrip()}\n\n---\nUnsubscribe: {unsub_url}"
+
+        return new_html, new_plain
+
+    @staticmethod
+    def _is_tracking_domain_aligned(sender_domain: str, tracking_url: str) -> bool:
+        """Return True if tracking_url shares the same root domain (last 2 labels) as sender_domain."""
+        from urllib.parse import urlparse
+        if not sender_domain or not tracking_url:
+            return True
+        s_dom = sender_domain.strip().lower().rstrip(".")
+        try:
+            t_host = (urlparse(tracking_url).hostname or "").strip().lower().rstrip(".")
+        except Exception:
+            return False
+        if not t_host:
+            return False
+        s_parts = s_dom.split(".")
+        t_parts = t_host.split(".")
+        s_root = ".".join(s_parts[-2:]) if len(s_parts) >= 2 else s_dom
+        t_root = ".".join(t_parts[-2:]) if len(t_parts) >= 2 else t_host
+        return s_root == t_root
+
     @classmethod
     def _send_smtp(
         cls, sender: SenderIdentity, recipient_email: str,
-        subject: str, html_body: str, plain_body: str = "", attachments: list = None
+        subject: str, html_body: str, plain_body: str = "", attachments: list = None,
+        unsubscribe_url: Optional[str] = None,
+        plain_text_only: bool = False,
     ) -> Dict:
         """
         Synchronous SMTP send. Returns dict with success/error info.
@@ -692,8 +808,19 @@ class EmailSenderService:
             if sender.smtp_username:
                 server.login(sender.smtp_username, password)
 
-            # Build dual-part (HTML + Plain text) email
-            if attachments:
+            # Build email MIME structure (pure text/plain if plain_text_only, else HTML + Plain)
+            if plain_text_only:
+                text_payload = plain_body or re.sub(r"<[^>]+>", "", html_body or "")
+                if attachments:
+                    msg = MIMEMultipart("mixed")
+                    msg.attach(MIMEText(text_payload, "plain", "utf-8"))
+                    for att in attachments:
+                        part = MIMEApplication(att["data"], Name=att["filename"])
+                        part["Content-Disposition"] = f'attachment; filename="{att["filename"]}"'
+                        msg.attach(part)
+                else:
+                    msg = MIMEText(text_payload, "plain", "utf-8")
+            elif attachments:
                 # Mixed message: Body parts + file attachments
                 msg = MIMEMultipart("mixed")
                 body_part = MIMEMultipart("alternative")
@@ -714,6 +841,22 @@ class EmailSenderService:
             msg["Subject"] = subject
             msg["From"] = f"{sender.display_name or 'GTMR'} <{sender.email}>"
             msg["To"] = recipient_email
+            sender_domain = (
+                getattr(sender, "domain", None)
+                or (sender.email.split("@")[1] if sender.email and "@" in sender.email else "gtmer.ai")
+            )
+            if not msg.get("Message-ID"):
+                msg["Message-ID"] = f"<{uuid.uuid4()}@{sender_domain}>"
+
+            # Phase 2: RFC 8058 One-Click Unsubscribe headers
+            effective_unsub = unsubscribe_url
+            if not effective_unsub and html_body:
+                m_unsub = re.search(r'href=["\']([^"\']*/t/u/[^"\']+)["\']', html_body, re.IGNORECASE)
+                if m_unsub:
+                    effective_unsub = m_unsub.group(1)
+            if effective_unsub:
+                msg["List-Unsubscribe"] = f"<{effective_unsub}>"
+                msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
 
             server.send_message(msg)
             server.quit()
@@ -803,6 +946,92 @@ class EmailSenderService:
             logger.info(f"♻️  Recycled {recycled} stale job(s) — drafts freed for re-queuing")
         return recycled
 
+    @staticmethod
+    async def _check_recipient_guardrails(
+        db: AsyncSession,
+        client_id,
+        project_id,
+        recipient_email: str,
+        email_type: str,
+        lead_data: dict,
+        record: dict,
+        policy: dict,
+    ) -> Optional[str]:
+        """Enforce recipient consent, per-recipient frequency cooldown, and follow-up caps."""
+        guardrails = (policy or {}).get("deliverability_guardrails", {})
+        rate_limits = (policy or {}).get("rate_limits", {})
+        clean_email = recipient_email.strip().lower()
+
+        if guardrails.get("require_recipient_consent"):
+            consent_vals = [
+                lead_data.get("consent"),
+                lead_data.get("opt_in"),
+                lead_data.get("marketing_consent"),
+                lead_data.get("email_permission"),
+            ]
+            if any(v is False for v in consent_vals) or not any(
+                v in (True, 1, "true", "yes", "opted_in", "1") for v in consent_vals if v is not None
+            ):
+                return "Recipient lacks opt-in consent"
+
+        if email_type == "follow_up" and guardrails.get("stop_on_reply", True):
+            replied = (
+                lead_data.get("replied")
+                or (record or {}).get("replied")
+                or lead_data.get("reply_received")
+                or str(lead_data.get("status") or "").lower() == "replied"
+            )
+            if replied:
+                return "Recipient already replied — stopping follow-ups"
+
+        min_days = int(rate_limits.get("min_days_between_recipient_emails", 0) or 0)
+        max_per_week = int(rate_limits.get("max_emails_per_recipient_per_week", 0) or 0)
+        max_follow_ups = int(guardrails.get("max_follow_ups", 0) or 0)
+
+        if min_days > 0 or max_per_week > 0:
+            now = datetime.now(timezone.utc)
+            if min_days > 0:
+                cutoff = now - timedelta(days=min_days)
+                recent_q = await db.execute(
+                    select(func.count(EmailSendJob.id)).where(
+                        EmailSendJob.client_id == client_id,
+                        EmailSendJob.recipient_email == clean_email,
+                        EmailSendJob.status == "sent",
+                        EmailSendJob.created_at >= cutoff,
+                    )
+                )
+                if (recent_q.scalar() or 0) > 0:
+                    return f"Recipient cooldown active ({min_days}d)"
+
+            if max_per_week > 0:
+                week_cutoff = now - timedelta(days=7)
+                week_q = await db.execute(
+                    select(func.count(EmailSendJob.id)).where(
+                        EmailSendJob.client_id == client_id,
+                        EmailSendJob.recipient_email == clean_email,
+                        EmailSendJob.status == "sent",
+                        EmailSendJob.created_at >= week_cutoff,
+                    )
+                )
+                week_cnt = week_q.scalar() or 0
+                if week_cnt >= max_per_week:
+                    return f"Recipient weekly frequency cap reached ({week_cnt}/{max_per_week})"
+
+        if email_type == "follow_up" and max_follow_ups > 0:
+            fu_q = await db.execute(
+                select(func.count(EmailSendJob.id)).where(
+                    EmailSendJob.client_id == client_id,
+                    EmailSendJob.project_id == project_id,
+                    EmailSendJob.recipient_email == clean_email,
+                    EmailSendJob.status == "sent",
+                )
+            )
+            sent_cnt = fu_q.scalar() or 0
+            if sent_cnt >= max_follow_ups:
+                return f"Follow-up cap reached ({sent_cnt}/{max_follow_ups})"
+
+        return None
+
     # ─── Scanner: Find approved drafts ───────────────
 
     @classmethod
@@ -839,6 +1068,7 @@ class EmailSenderService:
                         "project_id": d.project_id,
                         "record_id": d.record_id,
                         "sender_id": getattr(d, "sender_id", None),
+                        "email_type": getattr(d, "email_type", "cold_outreach"),
                         "tracking_id": dtid,
                     })
 
@@ -850,7 +1080,8 @@ class EmailSenderService:
             for draft_info in drafts_to_process:
                 try:
                     policy = await cls._get_policy(str(draft_info["client_id"]))
-                    if not cls._is_within_sending_window(policy):
+                    use_rcpt_tz = (policy.get("deliverability_guardrails") or {}).get("use_recipient_timezone", True)
+                    if not use_rcpt_tz and not cls._is_within_sending_window(policy):
                         logger.info(
                             f"⏰ Draft {str(draft_info['id'])[:8]}: skipped — outside sending window"
                         )
@@ -858,7 +1089,7 @@ class EmailSenderService:
 
                     # Gap 11: Send-time optimization — defer to preferred hour/day
                     sto = policy.get("send_time_optimization", {})
-                    if sto.get("enabled") and not cls._is_within_preferred_time(sto):
+                    if not use_rcpt_tz and sto.get("enabled") and not cls._is_within_preferred_time(sto):
                         logger.info(
                             f"⏰ Draft {str(draft_info['id'])[:8]}: deferred — "
                             f"outside preferred send time (STO enabled)"
@@ -950,6 +1181,55 @@ class EmailSenderService:
                         )
                         continue
 
+                    if use_rcpt_tz:
+                        sw_cfg = policy.get("sending_windows") or policy.get("sending_window") or {}
+                        rcpt_tz = cls._resolve_recipient_timezone(
+                            lead_data,
+                            fallback_tz=sw_cfg.get("timezone") or sto.get("default_timezone", "Asia/Kolkata"),
+                        )
+                        if not cls._is_within_sending_window(policy, tz_override=rcpt_tz):
+                            logger.info(
+                                f"⏰ Draft {str(draft_info['id'])[:8]}: skipped — outside recipient sending window ({rcpt_tz})"
+                            )
+                            continue
+                        if sto.get("enabled") and not cls._is_within_preferred_time(sto, tz_override=rcpt_tz):
+                            logger.info(
+                                f"⏰ Draft {str(draft_info['id'])[:8]}: deferred — outside recipient STO ({rcpt_tz})"
+                            )
+                            continue
+
+                    # Phase 4: Pre-send recipient verification (syntax, disposable, noreply, cached MX)
+                    from app.services.email_verification_service import EmailVerificationService
+                    try:
+                        r_cache = await cls.get_redis()
+                    except Exception:
+                        r_cache = None
+                    verify_res = await EmailVerificationService.verify_email(
+                        recipient_email, policy=policy, redis_client=r_cache
+                    )
+                    if not verify_res["valid"]:
+                        logger.warning(
+                            f"🚫 Draft {str(draft_info['id'])[:8]}: skipped — recipient {recipient_email} failed verification ({verify_res['reason']})"
+                        )
+                        if verify_res["reason"] in ("no_mx_record", "disposable_domain", "invalid_syntax"):
+                            async with AsyncSessionFactory() as sup_db:
+                                existing_sup = (await sup_db.execute(
+                                    select(EmailSuppression).where(
+                                        EmailSuppression.email == recipient_email.lower(),
+                                        EmailSuppression.client_id == draft_info["client_id"],
+                                    ).limit(1)
+                                )).scalar_one_or_none()
+                                if not existing_sup:
+                                    sup_db.add(EmailSuppression(
+                                        client_id=draft_info["client_id"],
+                                        email=recipient_email.lower(),
+                                        reason=verify_res["reason"],
+                                        source="pre_send_verify",
+                                        notes=f"Pre-send verification blocked: {verify_res['reason']}",
+                                    ))
+                                    await sup_db.commit()
+                        continue
+
                     # Dedicated transaction block for suppression check & send job enqueue
                     async with AsyncSessionFactory() as db:
                         suppressed = await db.execute(
@@ -961,6 +1241,22 @@ class EmailSenderService:
                         if suppressed.scalar_one_or_none():
                             logger.info(
                                 f"🚫 Draft {str(draft_info['id'])[:8]}: skipped — recipient {recipient_email} is suppressed"
+                            )
+                            continue
+
+                        rcpt_skip = await cls._check_recipient_guardrails(
+                            db=db,
+                            client_id=draft_info["client_id"],
+                            project_id=draft_info["project_id"],
+                            recipient_email=recipient_email,
+                            email_type=draft_info.get("email_type", "cold_outreach"),
+                            lead_data=lead_data,
+                            record=record,
+                            policy=policy,
+                        )
+                        if rcpt_skip:
+                            logger.info(
+                                f"🛡️  Draft {str(draft_info['id'])[:8]}: skipped — {rcpt_skip} ({recipient_email})"
                             )
                             continue
 
@@ -1253,23 +1549,49 @@ class EmailSenderService:
                     )
                     return True
 
-                # Prepare HTML body
-                html_body = cls._wrap_in_html(draft.body)
-
                 # Store original body before tracking injection
                 original_body = draft.body
+
+                # Phase 5: Plain-text cold outreach mode
+                content_rules = policy.get("content_rules", {})
+                plain_text_only = bool(content_rules.get("plain_text_only", False))
+
+                # Prepare HTML body (skipped when plain_text_only is enabled)
+                html_body = "" if plain_text_only else cls._wrap_in_html(draft.body)
 
                 # Analytics tracking injection
                 # Gap 9: Resolve tracking flags — UI keys take priority, legacy keys are aliases
                 tracking_config = policy.get("tracking", {})
-                inject_pixel = tracking_config.get(
+                inject_pixel = False if plain_text_only else tracking_config.get(
                     "open_tracking",
                     tracking_config.get("inject_pixel", True)
                 )
-                rewrite_links = tracking_config.get(
+                rewrite_links = False if plain_text_only else tracking_config.get(
                     "click_tracking",
                     tracking_config.get("rewrite_links", True)
                 )
+
+                # Phase 5: Tracking domain alignment check
+                if inject_pixel or rewrite_links:
+                    s_dom = getattr(sender, "domain", None) or (
+                        sender.email.split("@")[1] if sender.email and "@" in sender.email else ""
+                    )
+                    cfg_tracking_base = (
+                        getattr(sender, "tracking_domain", None)
+                        or tracking_config.get("tracking_domain")
+                        or settings.GTMR_API_URL.rstrip("/")
+                    )
+                    if s_dom and not cls._is_tracking_domain_aligned(s_dom, cfg_tracking_base):
+                        logger.warning(
+                            f"⚠️  Tracking domain '{cfg_tracking_base}' is not aligned with sender domain '{s_dom}'"
+                        )
+                        if tracking_config.get("require_aligned_tracking_domain", False):
+                            logger.info(
+                                f"Disabling pixel/link tracking for job {str(job.id)[:8]} due to unaligned tracking domain"
+                            )
+                            inject_pixel = False
+                            rewrite_links = False
+
                 tracking_pixel_id = None   # captured for callback
                 tracking_pixel_base_url = None  # base URL used for pixel
                 if inject_pixel or rewrite_links:
@@ -1498,15 +1820,41 @@ class EmailSenderService:
                         logger.warning(f"Attachment resolution failed (non-fatal): {att_block_err} — sending without attachments")
                 # ──────────────────────────────────────────────────────────
 
+                # Phase 2: One-Click Unsubscribe footer + headers when enabled in policy
+                plain_to_send = original_body
+                unsub_url = None
+                if tracking_config.get("unsubscribe_link", False):
+                    eff_tid = str(getattr(job, "tracking_id", None) or job.id)
+                    unsub_url = cls._build_unsubscribe_url(sender, tracking_config, eff_tid)
+                    html_body, plain_to_send = cls._inject_unsubscribe_footer(
+                        html_body, plain_to_send, unsub_url
+                    )
+
                 # Authoritative Pre-flight wire sanitization: ensure 100% clean HTML before dispatch
-                html_body = cls._clean_html_wire(html_body)
+                if not plain_text_only:
+                    html_body = cls._clean_html_wire(html_body)
 
                 # Send via SMTP (run in executor to avoid blocking)
                 loop = asyncio.get_event_loop()
-                smtp_result = await loop.run_in_executor(
-                    None, cls._send_smtp, sender, job.recipient_email, draft.subject, html_body, original_body,
-                    attachments if attachments else None
-                )
+                if unsub_url or plain_text_only:
+                    import functools
+                    smtp_fn = functools.partial(
+                        cls._send_smtp,
+                        sender,
+                        job.recipient_email,
+                        draft.subject,
+                        html_body,
+                        plain_to_send,
+                        attachments if attachments else None,
+                        unsubscribe_url=unsub_url,
+                        plain_text_only=plain_text_only,
+                    )
+                    smtp_result = await loop.run_in_executor(None, smtp_fn)
+                else:
+                    smtp_result = await loop.run_in_executor(
+                        None, cls._send_smtp, sender, job.recipient_email, draft.subject, html_body, plain_to_send,
+                        attachments if attachments else None
+                    )
 
 
                 if smtp_result["success"]:
@@ -1519,8 +1867,8 @@ class EmailSenderService:
                     draft.status = "sent"
                     # EmailDraft.sent_at is TIMESTAMP WITHOUT TIME ZONE — use naive UTC
                     draft.sent_at = now.replace(tzinfo=None)
-                    # Store tracked HTML + preserve original
-                    draft.body = html_body
+                    # Store tracked HTML (or plain text if plain_text_only) + preserve original
+                    draft.body = plain_to_send if plain_text_only else html_body
                     if not draft.context_snapshot:
                         draft.context_snapshot = {}
                     draft.context_snapshot["original_body"] = original_body

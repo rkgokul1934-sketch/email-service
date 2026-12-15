@@ -55,8 +55,10 @@ DEFAULT_POLICY = {
         "max_emails_per_day": 0,
         "max_emails_per_hour": 0,
         "max_emails_per_mailbox_per_day": 0,
-        "min_delay_between_emails_seconds": 0,
-        "max_delay_between_emails_seconds": 0,
+        "min_delay_between_emails_seconds": 10,
+        "max_delay_between_emails_seconds": 30,
+        "max_emails_per_recipient_per_week": 2,
+        "min_days_between_recipient_emails": 2,
     },
     "deliverability_guardrails": {
         "max_bounce_rate_percent": 5,
@@ -67,6 +69,13 @@ DEFAULT_POLICY = {
         "blacklist_check_enabled": True,     # Skip sending if domain is blacklisted
         "auto_suppress_on_bounce": True,
         "pause_sender_on_auth_fail": False,
+        "verify_recipient_mx": True,         # Phase 4: pre-send MX / syntax verification
+        "block_disposable_emails": True,     # Phase 4: skip disposable domains
+        "block_role_emails": False,          # Phase 4: optionally skip info@/sales@/support@
+        "max_follow_ups": 3,                 # Cap follow-up sends per recipient/campaign
+        "stop_on_reply": True,               # Stop follow-ups if recipient already replied
+        "require_recipient_consent": False,  # Optional consent/opt-in gate for marketing sends
+        "use_recipient_timezone": True,      # Prefer recipient country/timezone for business-hour windows
     },
     # tracking: supports both UI keys and legacy analytics-client keys as aliases
     "tracking": {
@@ -75,13 +84,17 @@ DEFAULT_POLICY = {
         "unsubscribe_link": True,   # UI key — controls unsubscribe footer injection
         "inject_pixel": True,       # Legacy analytics-client key (alias of open_tracking)
         "rewrite_links": True,      # Legacy analytics-client key (alias of click_tracking)
+        "require_aligned_tracking_domain": False,  # Phase 5: skip tracking if domain != sender root domain
     },
     "content_rules": {
         "max_links_per_email": 0,           # 0 = no limit
         "max_image_count": 0,               # 0 = no limit
         "require_plain_text_version": False,
+        "plain_text_only": False,           # Phase 5: send pure text/plain (best for 1:1 cold outreach)
         "require_unsubscribe": False,
         "forbidden_words": [],
+        "spam_check_enabled": True,         # Pre-send deterministic spam linter gate
+        "max_spam_score": 60,               # Block auto-approve/send at or above this score (0-100)
     },
     "warm_up": {
         "enabled": False,
@@ -161,7 +174,8 @@ POLICY_KEY_ORG = "gtmr:email_policy:{client_id}"
 
 
 async def _get_redis():
-    return aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+    from app.core.local_redis import create_redis_client
+    return create_redis_client(settings.REDIS_URL)
 
 
 def _merge_policy(base: dict, saved: dict) -> dict:
@@ -392,7 +406,10 @@ async def domain_health(
     snapshots = result.scalars().all()
     return {"snapshots": [
         {"id": str(s.id), "domain": s.domain, "health_score": s.health_score, "spf_status": s.spf_status,
-         "dkim_status": s.dkim_status, "dmarc_status": s.dmarc_status, "bounce_rate": s.bounce_rate,
+         "dkim_status": s.dkim_status, "dmarc_status": s.dmarc_status,
+         "blacklist_status": getattr(s, "blacklist_status", "clean"),
+         "listed_on": (s.details or {}).get("listed_on", []),
+         "bounce_rate": s.bounce_rate,
          "complaint_rate": s.complaint_rate, "created_at": s.created_at.isoformat() if s.created_at else None}
         for s in snapshots
     ]}

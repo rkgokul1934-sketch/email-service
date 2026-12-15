@@ -298,6 +298,23 @@ async def enqueue_draft(req: EnqueueDraftRequest, user: ServiceUser = Depends(ge
     if not req.recipient_email or "@" not in req.recipient_email:
         raise HTTPException(400, "Invalid recipient email")
 
+    from app.api.policy import get_effective_policy
+    from app.services.email_verification_service import EmailVerificationService
+    policy = await get_effective_policy(req.client_id, req.project_id)
+    try:
+        r_cache = await EmailSenderService.get_redis()
+    except Exception:
+        r_cache = None
+    verify_res = await EmailVerificationService.verify_email(
+        req.recipient_email, policy=policy, redis_client=r_cache
+    )
+    if not verify_res["valid"]:
+        return {
+            "status": "invalid_recipient",
+            "reason": verify_res["reason"],
+            "message": f"Recipient {req.recipient_email} failed pre-send verification ({verify_res['reason']})",
+        }
+
     from app.services.email_service import EmailService
     is_valid, err_reason = EmailService.validate_email_content(req.subject, req.body)
     if not is_valid:
