@@ -1,4 +1,5 @@
 import { apiFetch, state, qs, toast, esc, statusBadge, fmtDate } from "../api.js";
+import { renderKvGrid } from "../renderers.js";
 
 export async function renderLeads(container) {
   container.innerHTML = `
@@ -33,14 +34,23 @@ export async function renderLeads(container) {
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Bulk Import Leads (CSV Lines)</h3>
-          <span class="badge badge-blue">POST /api/leads/import</span>
+          <h3 class="card-title">Bulk Import Leads (Excel / CSV)</h3>
+          <span class="badge badge-blue">POST /api/leads/import-file</span>
         </div>
         <div class="form-group" style="margin-bottom:10px">
-          <label>Format per line: email, name, company, country</label>
-          <textarea id="ld-bulk-txt" rows="4" placeholder="john@acme.com, John Doe, Acme, USA&#10;anna@ukcorp.co.uk, Anna Smith, UKCorp, UK"></textarea>
+          <label>Upload Excel (.xlsx) or CSV (.csv) File — headers: email, name, company, country (plus optional columns)</label>
+          <div class="actions-row">
+            <input id="ld-file" type="file" accept=".xlsx,.csv" style="flex:1;min-width:200px" />
+            <button id="ld-file-btn" type="button" class="btn btn-primary btn-sm">⬆ Upload &amp; Import</button>
+          </div>
         </div>
-        <button id="ld-bulk-btn" class="btn btn-sm">Import &amp; Deduplicate</button>
+        <hr class="section-divider" />
+        <div class="form-group" style="margin-bottom:10px">
+          <label>Or Paste CSV Lines (email, name, company, country)</label>
+          <textarea id="ld-bulk-txt" rows="3" placeholder="john@acme.com, John Doe, Acme, USA&#10;anna@ukcorp.co.uk, Anna Smith, UKCorp, UK"></textarea>
+        </div>
+        <button id="ld-bulk-btn" class="btn btn-sm">Import Pasted Lines</button>
+        <div id="ld-import-out" style="margin-top:10px"></div>
       </div>
     </div>
 
@@ -149,6 +159,40 @@ export async function renderLeads(container) {
     }
   };
 
+  function showImportSummary(res, title) {
+    document.getElementById("ld-import-out").innerHTML = `
+      <div class="result-panel">
+        <div class="result-header">
+          <strong>${esc(title)}</strong>
+          <span class="badge ${res.imported ? "badge-green" : "badge-yellow"}">${res.imported ?? 0} Imported</span>
+        </div>
+        ${renderKvGrid([
+          ["File", res.filename || "Pasted lines"],
+          ["Imported / Updated", res.imported ?? 0],
+          ["Skipped / Duplicates", res.skipped ?? 0],
+          ["Invalid Rows", res.invalid ?? 0],
+        ])}
+      </div>
+    `;
+  }
+
+  document.getElementById("ld-file-btn").onclick = async () => {
+    const inp = document.getElementById("ld-file");
+    if (!inp.files.length) return toast("Select an .xlsx or .csv file first", "warning");
+    const fd = new FormData();
+    fd.append("file", inp.files[0]);
+    if (state.projectId) fd.append("project_id", state.projectId);
+    try {
+      const res = await apiFetch("/api/leads/import-file", { method: "POST", body: fd, isFormData: true });
+      showImportSummary(res, "Spreadsheet Import Complete");
+      toast(`Imported ${res.imported} lead(s) (skipped ${res.skipped})`, "success");
+      inp.value = "";
+      loadLeads();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  };
+
   document.getElementById("ld-bulk-btn").onclick = async () => {
     const raw = document.getElementById("ld-bulk-txt").value.trim();
     if (!raw) return toast("Paste CSV lines first", "warning");
@@ -169,6 +213,7 @@ export async function renderLeads(container) {
         method: "POST",
         body: { project_id: state.projectId || null, leads },
       });
+      showImportSummary(res, "Bulk Paste Import Complete");
       toast(`Imported ${res.imported} lead(s) (skipped ${res.skipped})`, "success");
       document.getElementById("ld-bulk-txt").value = "";
       loadLeads();

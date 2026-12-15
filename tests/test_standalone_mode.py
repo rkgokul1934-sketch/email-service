@@ -475,6 +475,58 @@ class TestStandaloneMode(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_leads_import_file_xlsx_and_csv(self):
+        import io
+        import zipfile
+
+        # Build minimal .xlsx with sharedStrings + inlineStr + extra custom column
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<si><t>Email</t></si><si><t>Name</t></si><si><t>Company</t></si><si><t>Country</t></si><si><t>Industry</t></si>'
+                '<si><t>priya@xlstest.io</t></si><si><t>Priya</t></si><si><t>Acme XLS</t></si><si><t>IN</t></si><si><t>Fintech</t></si>'
+                '</sst>',
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c><c r="E1" t="s"><v>4</v></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>5</v></c><c r="B2" t="s"><v>6</v></c><c r="C2" t="s"><v>7</v></c><c r="D2" t="s"><v>8</v></c><c r="E2" t="s"><v>9</v></c></row>'
+                '<row r="3"><c r="A3" t="inlineStr"><is><t>priya@xlstest.io</t></is></c></row>'
+                '<row r="4"><c r="A4" t="inlineStr"><is><t>bad-email</t></is></c></row>'
+                '</sheetData></worksheet>',
+            )
+
+        r_xlsx = self.client.post(
+            "/api/v1/email-service/api/leads/import-file",
+            headers=self.headers,
+            files={"file": ("leads.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_xlsx.status_code, 200, r_xlsx.text)
+        body = r_xlsx.json()
+        self.assertEqual(body["imported"], 1)
+        self.assertEqual(body["skipped"], 2)  # duplicate row + invalid row
+        self.assertEqual(body["invalid"], 1)
+
+        csv_bytes = b"Email,Name,Company,Country\nraj@csvtest.io,Raj,Beta,USA\n"
+        r_csv = self.client.post(
+            "/api/v1/email-service/api/leads/import-file",
+            headers=self.headers,
+            files={"file": ("leads.csv", csv_bytes, "text/csv")},
+        )
+        self.assertEqual(r_csv.status_code, 200, r_csv.text)
+        self.assertEqual(r_csv.json()["imported"], 1)
+
+        r_list = self.client.get("/api/v1/email-service/api/leads/", headers=self.headers)
+        emails = {l["email"]: l for l in r_list.json()["leads"]}
+        self.assertIn("priya@xlstest.io", emails)
+        self.assertEqual(emails["priya@xlstest.io"]["custom_fields"].get("industry"), "Fintech")
+        self.assertIn("raj@csvtest.io", emails)
+
 
 if __name__ == "__main__":
     unittest.main()
