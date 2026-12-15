@@ -1,4 +1,4 @@
-import { apiFetch, state, qs, toast, esc, statusBadge, fmtDate } from "../api.js";
+import { apiFetch, state, qs, toast, esc, statusBadge, fmtDate, openModal, closeModal } from "../api.js";
 import { renderKvGrid } from "../renderers.js";
 
 export async function renderLeads(container) {
@@ -98,6 +98,7 @@ export async function renderLeads(container) {
                     <td><span class="stat-sub">${fmtDate(l.created_at)}</span></td>
                     <td>
                       <div class="actions-row">
+                        <button class="btn btn-xs" data-act="edit" data-id="${l.id}" title="Edit Lead Details">✎ Edit</button>
                         <button class="btn btn-xs" data-act="toggle-reply" data-id="${l.id}" data-rep="${l.replied}">${l.replied ? "Unmark Replied" : "Mark Replied"}</button>
                         <button class="btn btn-xs btn-danger" data-act="del" data-id="${l.id}">Delete</button>
                       </div>
@@ -113,9 +114,12 @@ export async function renderLeads(container) {
       box.querySelectorAll("button[data-act]").forEach((btn) => {
         const id = btn.dataset.id;
         const act = btn.dataset.act;
+        const lead = leads.find((x) => String(x.id) === id);
         btn.onclick = async () => {
           try {
-            if (act === "toggle-reply") {
+            if (act === "edit" && lead) {
+              openEditLeadModal(lead);
+            } else if (act === "toggle-reply") {
               const nextVal = btn.dataset.rep !== "true";
               await apiFetch(`/api/leads/${id}`, { method: "PATCH", body: { replied: nextVal } });
               toast(`Lead marked ${nextVal ? "replied" : "unreplied"}`, "success");
@@ -133,6 +137,51 @@ export async function renderLeads(container) {
     } catch (err) {
       box.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
     }
+  }
+
+  function openEditLeadModal(lead) {
+    const wrap = document.createElement("div");
+    wrap.innerHTML = `
+      <form id="el-form">
+        <div class="form-grid" style="margin-bottom:12px">
+          <div class="form-group"><label>Email*</label><input id="el-email" type="email" required value="${esc(lead.email)}" /></div>
+          <div class="form-group"><label>Name</label><input id="el-name" type="text" value="${esc(lead.name || "")}" /></div>
+          <div class="form-group"><label>Company</label><input id="el-company" type="text" value="${esc(lead.company_name || "")}" /></div>
+          <div class="form-group"><label>Country</label><input id="el-country" type="text" value="${esc(lead.country || "")}" /></div>
+          <div class="form-group"><label>Timezone</label><input id="el-tz" type="text" placeholder="Auto" value="${esc(lead.timezone || "")}" /></div>
+          <div class="actions-row" style="align-self:end">
+            <label class="checkbox-row"><input id="el-consent" type="checkbox" ${lead.consent ? "checked" : ""} /> Opt-in Consent</label>
+          </div>
+        </div>
+        <div class="actions-row">
+          <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+          <button type="button" id="el-cancel" class="btn btn-sm">Cancel</button>
+        </div>
+      </form>
+    `;
+    openModal(`Edit Lead — ${lead.name || lead.email}`, wrap);
+    wrap.querySelector("#el-cancel").onclick = closeModal;
+    wrap.querySelector("#el-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiFetch(`/api/leads/${lead.id}`, {
+          method: "PATCH",
+          body: {
+            email: wrap.querySelector("#el-email").value.trim(),
+            name: wrap.querySelector("#el-name").value.trim(),
+            company_name: wrap.querySelector("#el-company").value.trim(),
+            country: wrap.querySelector("#el-country").value.trim(),
+            timezone: wrap.querySelector("#el-tz").value.trim(),
+            consent: wrap.querySelector("#el-consent").checked,
+          },
+        });
+        toast("Lead updated", "success");
+        closeModal();
+        loadLeads();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
   }
 
   document.getElementById("ld-create-form").onsubmit = async (e) => {

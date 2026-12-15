@@ -78,6 +78,25 @@ class TestStandaloneMode(unittest.TestCase):
         self.assertEqual(imp.json()["imported"], 1)
         self.assertEqual(imp.json()["skipped"], 1)
 
+        # 1b. Update lead email & details via PATCH
+        listed = self.client.get("/api/v1/email-service/api/leads/", headers=self.headers)
+        self.assertEqual(listed.status_code, 200)
+        lead_id = listed.json()["leads"][0]["id"]
+        bad_patch = self.client.patch(
+            f"/api/v1/email-service/api/leads/{lead_id}",
+            headers=self.headers,
+            json={"email": "not-an-email"},
+        )
+        self.assertEqual(bad_patch.status_code, 400)
+        ok_patch = self.client.patch(
+            f"/api/v1/email-service/api/leads/{lead_id}",
+            headers=self.headers,
+            json={"email": "alice@acme.io", "name": "Alice Updated", "company_name": "Acme IO"},
+        )
+        self.assertEqual(ok_patch.status_code, 200)
+        self.assertEqual(ok_patch.json()["lead"]["email"], "alice@acme.io")
+        self.assertEqual(ok_patch.json()["lead"]["name"], "Alice Updated")
+
         # 2. Spammy manual draft blocked on auto_approve
         with patch("app.api.policy.get_effective_policy", new=AsyncMock(return_value={})):
             spam_res = self.client.post(

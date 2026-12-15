@@ -37,6 +37,7 @@ class LeadCreateRequest(BaseModel):
 
 
 class LeadUpdateRequest(BaseModel):
+    email: Optional[str] = Field(default=None, min_length=3, max_length=255)
     name: Optional[str] = None
     company_name: Optional[str] = None
     country: Optional[str] = None
@@ -44,6 +45,14 @@ class LeadUpdateRequest(BaseModel):
     consent: Optional[bool] = None
     replied: Optional[bool] = None
     custom_fields: Optional[Dict[str, Any]] = None
+
+
+def _normalize_and_validate_email(email: str) -> str:
+    """Normalize email and verify basic domain format."""
+    clean_email = (email or "").strip().lower()
+    if "@" not in clean_email or "." not in clean_email.split("@", 1)[1]:
+        raise ValueError("Invalid email address")
+    return clean_email
 
 
 class LeadBulkImportRequest(BaseModel):
@@ -82,9 +91,7 @@ async def upsert_local_lead(
     custom_fields: Optional[Dict[str, Any]] = None,
 ) -> LocalLead:
     """Create or update a local lead keyed by (client_id, project_id, email)."""
-    clean_email = email.strip().lower()
-    if "@" not in clean_email or "." not in clean_email.split("@", 1)[1]:
-        raise ValueError("Invalid email address")
+    clean_email = _normalize_and_validate_email(email)
     eff_project = project_id or DEFAULT_STANDALONE_PROJECT_ID
 
     res = await db.execute(
@@ -457,6 +464,23 @@ async def update_lead(
     lead = res.scalar_one_or_none()
     if not lead:
         raise HTTPException(404, "Lead not found")
+    if req.email is not None:
+        try:
+            clean_email = _normalize_and_validate_email(req.email)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if clean_email != lead.email:
+            dup = (await db.execute(
+                select(LocalLead.id).where(
+                    LocalLead.client_id == user.client_id,
+                    LocalLead.project_id == lead.project_id,
+                    LocalLead.email == clean_email,
+                    LocalLead.id != lead.id,
+                ).limit(1)
+            )).scalar_one_or_none()
+            if dup:
+                raise HTTPException(400, "Another lead with this email already exists in this campaign")
+            lead.email = clean_email
     if req.name is not None:
         lead.name = req.name.strip()
     if req.company_name is not None:
