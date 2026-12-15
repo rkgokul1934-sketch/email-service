@@ -14,7 +14,11 @@ from app.config import settings
 
 IS_SQLITE = settings.DATABASE_URL.startswith("sqlite")
 
-engine = create_async_engine(settings.DATABASE_URL, echo=settings.DEBUG, pool_pre_ping=not IS_SQLITE)
+_engine_kwargs = {"echo": settings.DEBUG, "pool_pre_ping": not IS_SQLITE}
+if IS_SQLITE:
+    _engine_kwargs["connect_args"] = {"timeout": 30}
+
+engine = create_async_engine(settings.DATABASE_URL, **_engine_kwargs)
 AsyncSessionFactory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 

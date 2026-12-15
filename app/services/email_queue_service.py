@@ -181,7 +181,7 @@ class EmailQueueService:
                 from app.models.local_lead import LocalLead
                 async with AsyncSessionFactory() as local_db:
                     leads = (await local_db.execute(
-                        select(LocalLead).order_by(LocalLead.created_at.desc()).limit(200)
+                        select(LocalLead).where(LocalLead.replied == False).order_by(LocalLead.created_at.desc()).limit(200)
                     )).scalars().all()
                     for ld in leads:
                         has_draft = (await local_db.execute(
@@ -1105,6 +1105,7 @@ class EmailQueueService:
     @classmethod
     async def scanner_loop(cls):
         logger.info("Email scanner started")
+        await asyncio.sleep(5)
         while cls._running:
             try:
                 await cls.scan_for_eligible()
@@ -1124,8 +1125,7 @@ class EmailQueueService:
             return
         cls._running = True
         cls._worker_task = asyncio.create_task(cls.worker_loop())
-        # Scanner loop is run by API Gateway (EmailGenQueueService) directly querying the DB.
-        # cls._scanner_task = asyncio.create_task(cls.scanner_loop())
+        cls._scanner_task = asyncio.create_task(cls.scanner_loop())
         if settings.EMAIL_REGEN_ENABLED:
             cls._regen_task = asyncio.create_task(cls.regen_loop())
         cls._stale_task = asyncio.create_task(cls.stale_drafts_loop())

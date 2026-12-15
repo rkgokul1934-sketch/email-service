@@ -143,6 +143,38 @@ async def list_leads(
     return {"leads": [_lead_to_dict(l) for l in leads], "total": len(leads)}
 
 
+async def _enqueue_leads_for_generation(db: AsyncSession, leads: List[LocalLead]) -> int:
+    """Commit newly saved leads and enqueue eligible ones into AI generation queue."""
+    from app.config import settings
+    from app.models.email_draft import EmailDraft
+    from app.services.email_queue_service import EmailQueueService, PROCESSING_KEY, QUEUE_KEY
+
+    await db.commit()
+    if not settings.EMAIL_QUEUE_ENABLED or not leads:
+        return 0
+
+    queued = 0
+    try:
+        r = await EmailQueueService.get_redis()
+        existing_q = await r.zrange(QUEUE_KEY, 0, -1)
+        for ld in leads:
+            if ld.replied:
+                continue
+            has_draft = (await db.execute(
+                select(EmailDraft.id).where(EmailDraft.record_id == ld.id).limit(1)
+            )).scalar_one_or_none()
+            if has_draft:
+                continue
+            rid = str(ld.id)
+            if await r.sismember(PROCESSING_KEY, rid) or any(rid in item for item in existing_q):
+                continue
+            await EmailQueueService.enqueue(rid, str(ld.project_id), str(ld.client_id), "cold_outreach", 1)
+            queued += 1
+    except Exception:
+        pass
+    return queued
+
+
 @router.post("/", status_code=201)
 async def create_or_update_lead(
     req: LeadCreateRequest,
@@ -162,7 +194,8 @@ async def create_or_update_lead(
             consent=req.consent,
             custom_fields=req.custom_fields,
         )
-        return {"lead": _lead_to_dict(lead)}
+        queued = await _enqueue_leads_for_generation(db, [lead])
+        return {"lead": _lead_to_dict(lead), "queued": queued}
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -328,6 +361,7 @@ async def _import_lead_items(
     skipped = 0
     invalid = pre_invalid
     seen = set()
+    saved_leads: List[LocalLead] = []
     for item in items:
         clean = item.email.strip().lower()
         if clean in seen:
@@ -335,7 +369,7 @@ async def _import_lead_items(
             continue
         seen.add(clean)
         try:
-            await upsert_local_lead(
+            lead = await upsert_local_lead(
                 db=db,
                 client_id=client_id,
                 project_id=item.project_id or default_project_id,
@@ -347,14 +381,17 @@ async def _import_lead_items(
                 consent=item.consent,
                 custom_fields=item.custom_fields,
             )
+            saved_leads.append(lead)
             imported += 1
         except ValueError:
             invalid += 1
             skipped += 1
+    queued = await _enqueue_leads_for_generation(db, saved_leads)
     return {
         "imported": imported,
         "skipped": skipped,
         "invalid": invalid,
+        "queued": queued,
         "total_rows": imported + skipped + pre_invalid,
     }
 

@@ -169,6 +169,7 @@ export async function renderLeads(container) {
         ${renderKvGrid([
           ["File", res.filename || "Pasted lines"],
           ["Imported / Updated", res.imported ?? 0],
+          ["Queued for AI Draft", res.queued ?? 0],
           ["Skipped / Duplicates", res.skipped ?? 0],
           ["Invalid Rows", res.invalid ?? 0],
         ])}
@@ -185,7 +186,7 @@ export async function renderLeads(container) {
     try {
       const res = await apiFetch("/api/leads/import-file", { method: "POST", body: fd, isFormData: true });
       showImportSummary(res, "Spreadsheet Import Complete");
-      toast(`Imported ${res.imported} lead(s) (skipped ${res.skipped})`, "success");
+      toast(`Imported ${res.imported} lead(s), queued ${res.queued ?? 0} for AI draft`, "success");
       inp.value = "";
       loadLeads();
     } catch (err) {
