@@ -1,0 +1,585 @@
+"""Warmup Service - Autonomous Peer-to-Peer (P2P) Synthetic Warmup Engine.
+
+Responsible for:
+1. Dispatching synthetic AI warmup emails between participating inboxes via SMTP.
+2. Inbound IMAP polling to rescue warmup emails from SPAM to INBOX (positive deliverability signal).
+3. Simulating human engagement (opening, starring, and sending contextual AI replies).
+4. Automated midnight progression along provider-specific ramp-up curves.
+5. Daily deliverability health logging to warm_up_logs.
+"""
+import asyncio
+import email
+from email.header import decode_header
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+import imaplib
+import logging
+import random
+import secrets
+import smtplib
+import uuid
+from datetime import datetime, timezone, timedelta, date as date_type
+from typing import Dict, List, Optional, Tuple
+
+from sqlalchemy import select, func, and_, or_, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import AsyncSessionFactory
+from app.models.sender_identity import SenderIdentity
+from app.models.warm_up_log import WarmUpLog
+from app.models.warmup_pool_message import WarmupPoolMessage
+from app.models.email_send_job import EmailSendJob
+from app.core.provider_presets import get_warmup_schedule, WARMUP_SCHEDULES
+
+logger = logging.getLogger("warmup_service")
+
+# Realistic professional conversation templates for synthetic warmup
+WARMUP_CONVERSATION_STARTERS = [
+    ("Quick question regarding Q3 roadmap", "Hi {name},\n\nI was reviewing our notes from last week's sync and wanted to confirm if the updated milestones for Q3 are still on schedule?\n\nLet me know if you have 5 minutes to connect tomorrow.\n\nBest regards,\n{sender_name}"),
+    ("Follow-up on the integration documentation", "Hey {name},\n\nThanks for sharing the API documentation earlier. Everything looks clear on our end, but we had a brief question about the webhook payload structure.\n\nCould you take a look when you have a moment?\n\nWarmly,\n{sender_name}"),
+    ("Feedback on the presentation deck", "Hi {name},\n\nGreat work on the updated slide deck. The executive summary slide is much punchier now. I made a few minor comments in slide 4 regarding the quarterly numbers.\n\nCheers,\n{sender_name}"),
+    ("Scheduling next week's team check-in", "Hi {name},\n\nHope you are having a productive week! Are we still good for our recurring catch-up next Tuesday around 2:00 PM?\n\nLet me know if we need to adjust the timing.\n\nBest,\n{sender_name}"),
+    ("Vendor inquiry & contract renewal", "Hey {name},\n\nOur operations team is currently reviewing vendor renewals for next quarter and wanted to check if there are any updated service terms we should be aware of?\n\nThanks in advance,\n{sender_name}"),
+    ("Product feedback & feature request notes", "Hi {name},\n\nWe gathered initial feedback from the beta testing group this morning. Overall sentiments are very positive, especially around the speed improvements.\n\nI will send over the compiled summary shortly.\n\nBest,\n{sender_name}"),
+    ("Coffee catch-up / quick sync", "Hi {name},\n\nIt has been a little while since we last spoke. Would love to catch up briefly this week if your schedule permits.\n\nLet me know what day works best for you.\n\nWarm regards,\n{sender_name}"),
+]
+
+WARMUP_REPLIES = [
+    "Hi {sender_name},\n\nThanks for checking in! Yes, everything is on track for Q3. Let's sync briefly tomorrow afternoon.\n\nBest,\n{name}",
+    "Hey {sender_name},\n\nGood timing! I just reviewed the payload structure and it aligns with the v2 specs. Happy to jump on a quick call if helpful.\n\nCheers,\n{name}",
+    "Hi {sender_name},\n\nThanks for reviewing the deck! I incorporated your notes into slide 4 and re-uploaded the latest version.\n\nBest regards,\n{name}",
+    "Hey {sender_name},\n\nTuesday at 2:00 PM works perfectly for me. Looking forward to our discussion.\n\nWarmly,\n{name}",
+    "Hi {sender_name},\n\nNo changes to the standard renewal terms on our end. I'll send over the updated order form by end of day.\n\nThanks,\n{name}",
+    "Hey {sender_name},\n\nThrilled to hear the beta feedback is positive! Really looking forward to the compiled summary.\n\nBest,\n{name}",
+]
+
+
+class WarmupService:
+    _running: bool = False
+    _task: Optional[asyncio.Task] = None
+    _poll_interval_seconds: int = 600  # Run cycles every 10 minutes
+    _last_progression_date: Optional[date_type] = None
+
+    @classmethod
+    async def start(cls):
+        """Start the background warmup worker."""
+        if cls._running:
+            return
+        cls._running = True
+        cls._task = asyncio.create_task(cls._loop())
+        logger.info("🔥 Autonomous Warmup Service started (P2P Pool + IMAP Rescue + Auto-Progression)")
+
+    @classmethod
+    async def stop(cls):
+        """Stop the background warmup worker."""
+        cls._running = False
+        if cls._task:
+            cls._task.cancel()
+            try:
+                await cls._task
+            except asyncio.CancelledError:
+                pass
+            cls._task = None
+        logger.info("Autonomous Warmup Service stopped")
+
+    @classmethod
+    async def _loop(cls):
+        """Main autonomous daemon loop."""
+        while cls._running:
+            try:
+                async with AsyncSessionFactory() as db:
+                    now_utc = datetime.now(timezone.utc)
+
+                    # 1. Midnight Progression Cycle (Runs once per calendar day at 00:05+ UTC)
+                    today = now_utc.date()
+                    if cls._last_progression_date != today:
+                        logger.info(f"Running daily warmup progression evaluation for {today}...")
+                        await cls.advance_daily_warmup(db)
+                        cls._last_progression_date = today
+
+                    # 2. Inbound IMAP Scan & Spam Rescue Cycle
+                    await cls.run_imap_scan_cycle(db)
+
+                    # 3. P2P Synthetic Warmup Dispatch Cycle
+                    await cls.run_dispatch_cycle(db)
+
+                    await db.commit()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in WarmupService loop: {e}", exc_info=True)
+
+            try:
+                await asyncio.sleep(cls._poll_interval_seconds)
+            except asyncio.CancelledError:
+                break
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 1. Inbound IMAP Scan & Spam Rescue Cycle
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @classmethod
+    async def run_imap_scan_cycle(cls, db: AsyncSession) -> Dict:
+        """
+        Connect to inboxes participating in the warmup pool via IMAP,
+        scan INBOX and SPAM folders for warmup tokens, rescue emails from spam,
+        mark them as read/important, and schedule contextual replies.
+        """
+        # Fetch active senders with IMAP configured
+        result = await db.execute(
+            select(SenderIdentity).where(
+                SenderIdentity.is_active == True,
+                SenderIdentity.is_verified == True,
+                SenderIdentity.imap_enabled == True,
+                SenderIdentity.is_warmup_pool_enabled == True,
+                SenderIdentity.warm_up_status.in_(["active", "warming", "warm"]),
+            )
+        )
+        senders = result.scalars().all()
+        rescued_total = 0
+        opened_total = 0
+        replied_total = 0
+
+        for sender in senders:
+            try:
+                rescued, opened, replied = await cls._scan_sender_inbox(db, sender)
+                rescued_total += rescued
+                opened_total += opened
+                replied_total += replied
+            except Exception as e:
+                logger.warning(f"IMAP scan failed for {sender.email}: {e}")
+
+        if rescued_total > 0 or opened_total > 0:
+            logger.info(
+                f"🛡️  Warmup IMAP Cycle complete: {opened_total} opened, "
+                f"{rescued_total} rescued from SPAM, {replied_total} replied"
+            )
+        return {
+            "rescued_count": rescued_total,
+            "opened_count": opened_total,
+            "replied_count": replied_total,
+        }
+
+    @classmethod
+    async def _scan_sender_inbox(cls, db: AsyncSession, sender: SenderIdentity) -> Tuple[int, int, int]:
+        """Scan a single sender's IMAP mailbox for warmup emails."""
+        from app.api.senders import _decrypt_password
+        if not sender.imap_host:
+            return 0, 0, 0
+
+        password = _decrypt_password(sender.imap_password_encrypted or sender.smtp_password_encrypted)
+        rescued_count = 0
+        opened_count = 0
+        replied_count = 0
+
+        def _do_imap_sync():
+            nonlocal rescued_count, opened_count, replied_count
+            conn = None
+            try:
+                conn = imaplib.IMAP4_SSL(sender.imap_host, sender.imap_port or 993, timeout=15)
+                conn.login(sender.imap_username or sender.smtp_username, password)
+
+                # Identify available folders
+                typ, folder_list = conn.list()
+                available_folders = [f.decode("utf-8", errors="ignore") for f in folder_list] if typ == "OK" else []
+
+                # Find spam folder names (provider specific)
+                spam_folder_candidates = ["[Gmail]/Spam", "Spam", "Junk", "Junk Email", "INBOX.Spam", "INBOX.Junk"]
+                target_spam_folder = None
+                for candidate in spam_folder_candidates:
+                    if any(f'"{candidate}"' in f or f"/{candidate}" in f or candidate in f for f in available_folders):
+                        target_spam_folder = candidate
+                        break
+
+                # ── 1. Check Spam Folder (Rescue Operation) ──
+                if target_spam_folder:
+                    try:
+                        res, _ = conn.select(f'"{target_spam_folder}"')
+                        if res == "OK":
+                            # Search for warmup header or identifier
+                            s_res, msg_nums = conn.search(None, 'HEADER X-GTMR-Warmup ""')
+                            if s_res != "OK" or not msg_nums[0]:
+                                s_res, msg_nums = conn.search(None, 'SUBJECT "GTMR-WU"')
+
+                            if s_res == "OK" and msg_nums[0]:
+                                for num in msg_nums[0].split():
+                                    f_res, data = conn.fetch(num, "(RFC822.HEADER)")
+                                    if f_res == "OK":
+                                        # Move message from Spam to INBOX
+                                        copy_res, _ = conn.copy(num, "INBOX")
+                                        if copy_res == "OK":
+                                            conn.store(num, "+FLAGS", "\\Deleted")
+                                            rescued_count += 1
+                                conn.expunge()
+                    except Exception as spam_e:
+                        logger.debug(f"Spam check note for {sender.email}: {spam_e}")
+
+                # ── 2. Check INBOX (Mark Read, Star, and Reply) ──
+                res, _ = conn.select("INBOX")
+                if res == "OK":
+                    s_res, msg_nums = conn.search(None, 'HEADER X-GTMR-Warmup "" UNSEEN')
+                    if s_res != "OK" or not msg_nums[0]:
+                        s_res, msg_nums = conn.search(None, 'SUBJECT "GTMR-WU" UNSEEN')
+
+                    if s_res == "OK" and msg_nums[0]:
+                        for num in msg_nums[0].split()[:15]:  # Limit batch
+                            f_res, data = conn.fetch(num, "(RFC822)")
+                            if f_res == "OK" and data and len(data) > 0 and isinstance(data[0], tuple):
+                                raw_email = data[0][1]
+                                msg = email.message_from_bytes(raw_email)
+
+                                token = msg.get("X-GTMR-Warmup", "")
+                                msg_id = msg.get("Message-ID", "")
+                                from_addr = msg.get("From", "")
+                                subject = msg.get("Subject", "")
+
+                                # Mark as Read (\Seen) and Flagged (Important)
+                                conn.store(num, "+FLAGS", "(\\Seen \\Flagged)")
+                                opened_count += 1
+
+                                # Check reply probability
+                                reply_prob = sender.warmup_reply_rate or 40
+                                if random.randint(1, 100) <= reply_prob and token:
+                                    # Queue immediate or synchronous reply
+                                    success = cls._send_warmup_reply_sync(sender, from_addr, subject, msg_id, token)
+                                    if success:
+                                        replied_count += 1
+            finally:
+                if conn:
+                    try:
+                        conn.logout()
+                    except Exception:
+                        pass
+
+        # Run blocking IMAP socket operations in async thread executor
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, _do_imap_sync)
+
+        if rescued_count > 0:
+            sender.spam_rescued_count = (sender.spam_rescued_count or 0) + rescued_count
+            await db.flush()
+
+        return rescued_count, opened_count, replied_count
+
+    @classmethod
+    def _send_warmup_reply_sync(cls, recipient: SenderIdentity, original_from: str, orig_subject: str, orig_msg_id: str, token: str) -> bool:
+        """Send a natural warmup reply via SMTP."""
+        from app.api.senders import _decrypt_password
+        try:
+            smtp_pw = _decrypt_password(recipient.smtp_password_encrypted)
+            from_name = recipient.display_name or "Alex"
+
+            # Parse original sender name
+            orig_name = "there"
+            if "<" in original_from:
+                orig_name = original_from.split("<")[0].strip().replace('"', '')
+
+            template = random.choice(WARMUP_REPLIES)
+            body = template.format(name=orig_name or "there", sender_name=from_name)
+
+            reply_subject = orig_subject if orig_subject.lower().startswith("re:") else f"Re: {orig_subject}"
+
+            msg = MIMEMultipart()
+            msg["From"] = f"{recipient.display_name} <{recipient.email}>" if recipient.display_name else recipient.email
+            msg["To"] = original_from
+            msg["Subject"] = reply_subject
+            msg["Message-ID"] = f"<gtmr-wu-reply-{secrets.token_hex(8)}@{recipient.domain}>"
+            if orig_msg_id:
+                msg["In-Reply-To"] = orig_msg_id
+                msg["References"] = orig_msg_id
+            msg["X-GTMR-Warmup"] = token
+
+            msg.attach(MIMEText(body, "plain", "utf-8"))
+
+            port = recipient.smtp_port or 587
+            enc = (recipient.smtp_encryption or "tls").lower()
+
+            if enc == "ssl" or port == 465:
+                server = smtplib.SMTP_SSL(recipient.smtp_host, port, timeout=15)
+            else:
+                server = smtplib.SMTP(recipient.smtp_host, port, timeout=15)
+                server.ehlo()
+                if enc == "tls" or server.has_extn("STARTTLS"):
+                    server.starttls()
+                    server.ehlo()
+
+            server.login(recipient.smtp_username, smtp_pw)
+            server.sendmail(recipient.email, [original_from], msg.as_string())
+            server.quit()
+            logger.info(f"💬 Warmup Reply sent from {recipient.email} to {original_from}")
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to send warmup reply from {recipient.email}: {e}")
+            return False
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 2. P2P Synthetic Warmup Dispatch Cycle
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @classmethod
+    async def run_dispatch_cycle(cls, db: AsyncSession) -> int:
+        """
+        Select participating senders, pair them across different domains,
+        and dispatch natural AI warmup conversations.
+        """
+        # Find active pool senders
+        result = await db.execute(
+            select(SenderIdentity).where(
+                SenderIdentity.is_active == True,
+                SenderIdentity.is_verified == True,
+                SenderIdentity.smtp_status != "disconnected",
+                SenderIdentity.is_warmup_pool_enabled == True,
+                SenderIdentity.warm_up_status.in_(["active", "warming"]),
+            )
+        )
+        pool = result.scalars().all()
+        if len(pool) < 2:
+            # Need at least 2 senders in the pool to exchange emails
+            return 0
+
+        dispatched_count = 0
+        today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+        for sender in pool:
+            # Check today's allowance
+            target_today = sender.daily_limit or 10
+
+            # Count warmup emails sent today by this sender
+            sent_today_res = await db.execute(
+                select(func.count()).where(
+                    WarmupPoolMessage.sender_id == sender.id,
+                    WarmupPoolMessage.sent_at >= today_start,
+                )
+            )
+            warmup_sent_today = sent_today_res.scalar() or 0
+
+            # If quota available for this hour
+            if warmup_sent_today < target_today:
+                # Select a recipient from pool (preferring a different domain)
+                other_candidates = [s for s in pool if s.id != sender.id]
+                diff_domain = [s for s in other_candidates if s.domain != sender.domain]
+                recipient = random.choice(diff_domain) if diff_domain else random.choice(other_candidates)
+
+                success = await cls._dispatch_single_warmup(db, sender, recipient)
+                if success:
+                    dispatched_count += 1
+
+        if dispatched_count > 0:
+            logger.info(f"✨ P2P Warmup Dispatch Cycle complete: {dispatched_count} synthetic emails sent")
+        return dispatched_count
+
+    @classmethod
+    async def _dispatch_single_warmup(cls, db: AsyncSession, sender: SenderIdentity, recipient: SenderIdentity) -> bool:
+        """Generate and dispatch an individual synthetic warmup email."""
+        from app.api.senders import _decrypt_password
+        try:
+            token = f"wu_{secrets.token_urlsafe(16)}"
+            sender_name = sender.display_name or sender.email.split("@")[0].capitalize()
+            recip_name = recipient.display_name or recipient.email.split("@")[0].capitalize()
+
+            template_subj, template_body = random.choice(WARMUP_CONVERSATION_STARTERS)
+            subject = f"{template_subj.format(name=recip_name, sender_name=sender_name)} [GTMR-WU]"
+            body = template_body.format(name=recip_name, sender_name=sender_name)
+
+            smtp_pw = _decrypt_password(sender.smtp_password_encrypted)
+
+            msg = MIMEMultipart()
+            msg["From"] = f"{sender.display_name} <{sender.email}>" if sender.display_name else sender.email
+            msg["To"] = recipient.email
+            msg["Subject"] = subject
+            msg["Message-ID"] = f"<gtmr-wu-{secrets.token_hex(8)}@{sender.domain}>"
+            msg["X-GTMR-Warmup"] = token
+
+            msg.attach(MIMEText(body, "plain", "utf-8"))
+
+            def _send_smtp():
+                port = sender.smtp_port or 587
+                enc = (sender.smtp_encryption or "tls").lower()
+                if enc == "ssl" or port == 465:
+                    srv = smtplib.SMTP_SSL(sender.smtp_host, port, timeout=15)
+                else:
+                    srv = smtplib.SMTP(sender.smtp_host, port, timeout=15)
+                    srv.ehlo()
+                    if enc == "tls" or srv.has_extn("STARTTLS"):
+                        srv.starttls()
+                        srv.ehlo()
+                srv.login(sender.smtp_username, smtp_pw)
+                srv.sendmail(sender.email, [recipient.email], msg.as_string())
+                srv.quit()
+
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, _send_smtp)
+
+            # Record message
+            wp_msg = WarmupPoolMessage(
+                client_id=sender.client_id,
+                sender_id=sender.id,
+                recipient_id=recipient.id,
+                thread_token=token,
+                subject=subject,
+                body=body,
+                status="sent",
+                sent_at=datetime.now(timezone.utc),
+            )
+            db.add(wp_msg)
+            sender.last_used_at = datetime.now(timezone.utc)
+            await db.flush()
+
+            logger.info(f"📤 P2P Warmup sent: {sender.email} → {recipient.email} (token={token[:10]}…)")
+            return True
+        except Exception as e:
+            logger.warning(f"Failed P2P warmup dispatch {sender.email} → {recipient.email}: {e}")
+            return False
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 3. Autonomous Daily Midnight Progression
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @classmethod
+    async def advance_daily_warmup(cls, db: AsyncSession) -> List[Dict]:
+        """
+        Evaluate yesterday's deliverability for all active warming senders,
+        advance warm_up_day if healthy, log snapshots to warm_up_logs,
+        and mark completed senders as warm.
+        """
+        result = await db.execute(
+            select(SenderIdentity).where(
+                SenderIdentity.is_active == True,
+                SenderIdentity.is_verified == True,
+                SenderIdentity.warm_up_status.in_(["active", "warming"]),
+            )
+        )
+        senders = result.scalars().all()
+        decisions = []
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date()
+
+        for sender in senders:
+            try:
+                dec = await cls._evaluate_sender_day(db, sender, yesterday)
+                decisions.append(dec)
+            except Exception as e:
+                logger.error(f"Error evaluating warmup progression for {sender.email}: {e}", exc_info=True)
+
+        await db.flush()
+        return decisions
+
+    @classmethod
+    async def _evaluate_sender_day(cls, db: AsyncSession, sender: SenderIdentity, target_date: date_type) -> Dict:
+        """Evaluate a single sender's daily deliverability and update warm_up_day."""
+        provider = (sender.stats or {}).get("sending_config", {}).get("provider", "custom")
+        strategy = sender.warmup_strategy or (sender.stats or {}).get("warmup_strategy", "conservative")
+        schedule = get_warmup_schedule(provider, strategy)
+        if not schedule:
+            schedule = WARMUP_SCHEDULES.get(strategy, WARMUP_SCHEDULES["conservative"])
+        total_days = max(schedule.keys())
+
+        current_day = sender.warm_up_day or 1
+
+        # Query yesterday's metrics
+        start_dt = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc)
+        end_dt = start_dt + timedelta(days=1)
+
+        # Real campaign sends
+        sent_jobs_q = select(func.count()).where(
+            EmailSendJob.sender_id == sender.id,
+            EmailSendJob.status == "sent",
+            EmailSendJob.sent_at >= start_dt,
+            EmailSendJob.sent_at < end_dt,
+        )
+        real_sent = (await db.execute(sent_jobs_q)).scalar() or 0
+
+        # Synthetic warmup sends
+        wu_sent_q = select(func.count()).where(
+            WarmupPoolMessage.sender_id == sender.id,
+            WarmupPoolMessage.sent_at >= start_dt,
+            WarmupPoolMessage.sent_at < end_dt,
+        )
+        wu_sent = (await db.execute(wu_sent_q)).scalar() or 0
+        total_sent = real_sent + wu_sent
+
+        # Bounces
+        bounced_q = select(func.count()).where(
+            EmailSendJob.sender_id == sender.id,
+            EmailSendJob.status == "bounced",
+            EmailSendJob.sent_at >= start_dt,
+            EmailSendJob.sent_at < end_dt,
+        )
+        bounces = (await db.execute(bounced_q)).scalar() or 0
+
+        # Opens & Rescues
+        wu_rescued_q = select(func.count()).where(
+            WarmupPoolMessage.recipient_id == sender.id,
+            WarmupPoolMessage.status == "rescued",
+            WarmupPoolMessage.sent_at >= start_dt,
+            WarmupPoolMessage.sent_at < end_dt,
+        )
+        rescues = (await db.execute(wu_rescued_q)).scalar() or 0
+
+        wu_replies_q = select(func.count()).where(
+            WarmupPoolMessage.sender_id == sender.id,
+            WarmupPoolMessage.status == "replied",
+            WarmupPoolMessage.sent_at >= start_dt,
+            WarmupPoolMessage.sent_at < end_dt,
+        )
+        replies = (await db.execute(wu_replies_q)).scalar() or 0
+
+        bounce_rate = (bounces / total_sent * 100) if total_sent > 0 else 0.0
+
+        # ── Decision Logic ──
+        target_limit = sender.warmup_target_limit or 50
+        decision = "advance"
+
+        if sender.smtp_status == "disconnected" or bounce_rate > 5.0:
+            # High risk — step back / cooldown
+            decision = "cooldown"
+            sender.daily_limit = max(2, int((sender.daily_limit or 10) * 0.7))
+            sender.health_score = max(30, (sender.health_score or 100) - 15)
+            logger.warning(f"⚠️  Warmup Cooldown for {sender.email}: Bounce rate={bounce_rate:.1f}%")
+        elif bounce_rate > 2.5:
+            # Moderate risk — hold at current level
+            decision = "hold"
+            logger.info(f"⏸️  Warmup Hold for {sender.email}: Day {current_day} (Stabilizing bounce rate {bounce_rate:.1f}%)")
+        else:
+            # Healthy — advance day!
+            if current_day >= total_days or sender.daily_limit >= target_limit:
+                sender.warm_up_status = "warm"
+                sender.daily_limit = target_limit
+                decision = "completed"
+                logger.info(f"🏆 Sender {sender.email} has FULLY WARMED! Target reached: {target_limit}/day")
+            else:
+                next_day = current_day + 1
+                sender.warm_up_day = next_day
+                new_limit = schedule.get(next_day, schedule.get(str(next_day), sender.daily_limit + 3))
+                sender.daily_limit = min(new_limit, target_limit)
+                decision = "advance"
+                logger.info(f"📈 Warmup Advanced for {sender.email}: Day {next_day}/{total_days} — limit={sender.daily_limit}/day")
+
+        # Record WarmUpLog row
+        w_log = WarmUpLog(
+            client_id=sender.client_id,
+            sender_id=sender.id,
+            date=target_date,
+            day_number=current_day,
+            emails_sent=total_sent,
+            emails_allowed=sender.daily_limit,
+            bounces=bounces,
+            opens=total_sent - bounces,
+            spam_rescued_count=rescues,
+            replies_sent=replies,
+            replies_received=replies,
+            health_score=sender.health_score or 100,
+            decision=decision,
+            status="completed",
+        )
+        db.add(w_log)
+        await db.flush()
+
+        return {
+            "sender_id": str(sender.id),
+            "email": sender.email,
+            "day": sender.warm_up_day,
+            "decision": decision,
+            "daily_limit": sender.daily_limit,
+            "bounces": bounces,
+            "total_sent": total_sent,
+        }

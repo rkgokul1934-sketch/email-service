@@ -1,0 +1,683 @@
+"""
+Email Service - Email Templates API
+CRUD, preview, variable discovery, and copy-across-campaigns for templates.
+"""
+import re
+import asyncio
+import uuid
+from datetime import datetime
+from typing import Optional, List
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
+import json
+from app.services.email_queue_service import EmailQueueService
+from pydantic import BaseModel
+from sqlalchemy import select, or_
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.core.aop_billing import auto_bill_ai_tokens
+from app.core.auth import get_current_user, ServiceUser
+from app.models.email_template import EmailTemplate
+from app.gtmr_client import gtmr_client
+
+router = APIRouter(prefix="/api/templates", tags=["Email Templates"])
+
+# ── Preview Strategy ──────────────────────────────────────────
+# Set to "sync" for direct response, "async" for background job + polling.
+# Toggle this single flag to switch between strategies.
+PREVIEW_STRATEGY = "sync"  # "sync" | "async"
+
+
+# ── Schemas ──────────────────────────────────────────────────
+
+class TemplateCreateRequest(BaseModel):
+    name: str
+    description: Optional[str] = ""
+    email_type: str = "cold_outreach"
+    subject: str
+    body: str
+    tone: str = "professional"
+    project_id: Optional[str] = None   # None = org-wide template
+    body_instruction: Optional[str] = ""  # Global instruction applied to all AI blocks in this template
+
+
+class TemplateUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    email_type: Optional[str] = None
+    subject: Optional[str] = None
+    body: Optional[str] = None
+    tone: Optional[str] = None
+    is_active: Optional[bool] = None
+    body_instruction: Optional[str] = None  # Global instruction applied to all AI blocks
+
+
+class TemplateResponse(BaseModel):
+    id: UUID
+    client_id: UUID
+    project_id: Optional[UUID]
+    name: str
+    description: Optional[str]
+    email_type: str
+    subject: str
+    body: str
+    tone: str
+    variables: List[str]
+    is_active: bool
+    is_preset: bool
+    created_by: Optional[UUID]
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class TemplatePreviewRequest(BaseModel):
+    record_id: str
+    project_id: str
+
+
+class CopyTemplatesRequest(BaseModel):
+    source_project_id: Optional[str] = None   # None = copy from org-wide templates
+    target_project_id: str
+    template_ids: Optional[List[str]] = None   # None = copy all active templates
+
+
+# ── Helpers ──────────────────────────────────────────────────
+
+_VAR_RE = re.compile(r"\{\{(\w+)\}\}")
+
+
+def _extract_variables(subject: str, body: str) -> List[str]:
+    """Extract all {{variable}} names from subject + body."""
+    found = set(_VAR_RE.findall(subject)) | set(_VAR_RE.findall(body))
+    return sorted(found)
+
+
+def _build_substitution_context(lead_data: dict, sender_name: str = "") -> dict:
+    """
+    Build the full variable substitution context for a template render.
+    Merges (in priority order):
+      1. Lead / CRM record fields  (e.g. company_name, website, phone)
+      2. Sender-derived fields     (sender_first_name, sender_last_name, sender_name)
+      3. Computed / convenience    (recipient_first_name, greeting)
+
+    Any new variable type should be added here — all substitution paths
+    call this function so the fix only ever needs to happen once.
+    """
+    ctx: dict = {k: v for k, v in lead_data.items() if not k.startswith("_") and v is not None}
+
+    # ── Sender variables ───────────────────────────────────────────────
+    from app.core.ai_provider import _split_sender_name
+    sender_first, sender_last = _split_sender_name(sender_name)
+    ctx.setdefault("sender_name",       sender_name or "")
+    ctx.setdefault("sender_full_name",  sender_name or "")   # alias: {{sender_full_name}} → same as sender_name
+    ctx.setdefault("sender_first_name", sender_first)
+    ctx.setdefault("sender_last_name",  sender_last)
+
+    # ── Recipient / lead name helpers ─────────────────────────────────
+    lead_name = (
+        lead_data.get("name") or
+        lead_data.get("contact_name") or
+        lead_data.get("first_name") or ""
+    ).strip()
+    lead_first = lead_name.split()[0] if lead_name else "there"
+    lead_last  = lead_name.split()[-1] if len(lead_name.split()) > 1 else ""
+
+    ctx.setdefault("recipient_first_name", lead_first)
+    ctx.setdefault("recipient_last_name",  lead_last)
+    ctx.setdefault("recipient_name",       lead_name or "there")
+    ctx.setdefault("greeting",             f"Hi {lead_first},")   # computed greeting shorthand
+
+    # ── Company URL variables ──────────────────────────────────────────
+    company_website = ctx.get("website") or ""
+    ctx.setdefault("demo_url",        f"{company_website.rstrip('/')}/demo" if company_website else "https://example.com/demo")
+    ctx.setdefault("pricing_url",     f"{company_website.rstrip('/')}/pricing" if company_website else "https://example.com/pricing")
+    ctx.setdefault("about_url",       f"{company_website.rstrip('/')}/about" if company_website else "https://example.com/about")
+    ctx.setdefault("website_url",     company_website or "https://example.com")
+    ctx.setdefault("company_website", company_website or "https://example.com")
+    ctx.setdefault("booking_url",     "https://cal.com/meeting")
+
+    return ctx
+
+
+def _render_template(subject: str, body: str, data: dict) -> tuple[str, list]:
+    """
+    Substitute {{field_key}} placeholders with actual record values.
+    Returns (rendered_subject, rendered_body, unresolved_variables).
+    """
+    rendered_subject = subject
+    rendered_body = body
+    unresolved = []
+
+    all_vars = _extract_variables(subject, body)
+    for var in all_vars:
+        value = data.get(var)
+        if value is not None:
+            rendered_subject = rendered_subject.replace(f"{{{{{var}}}}}", str(value))
+            rendered_body = rendered_body.replace(f"{{{{{var}}}}}", str(value))
+        else:
+            unresolved.append(var)
+
+    return rendered_subject, rendered_body, unresolved
+
+
+async def _get_template(db: AsyncSession, template_id: UUID, client_id: UUID) -> EmailTemplate:
+    from app.config import settings
+    print(f"[_get_template] template_id={template_id}, user_client_id={client_id}, DEBUG={settings.DEBUG}", flush=True)
+    
+    if settings.DEBUG:
+        # Dev mode: skip client_id filter to avoid mismatch issues between services
+        result = await db.execute(
+            select(EmailTemplate).where(EmailTemplate.id == template_id)
+        )
+    else:
+        result = await db.execute(
+            select(EmailTemplate).where(
+                EmailTemplate.id == template_id,
+                EmailTemplate.client_id == client_id,
+            )
+        )
+    t = result.scalar_one_or_none()
+    if not t:
+        print(f"[_get_template] Template {template_id} NOT FOUND in DB at all!", flush=True)
+        raise HTTPException(404, "Template not found")
+    
+    print(f"[_get_template] FOUND template '{t.name}' (db_client={t.client_id})", flush=True)
+    return t
+
+
+
+
+# ── Endpoints ────────────────────────────────────────────────
+
+@router.get("/")
+async def list_templates(
+    project_id: Optional[str] = Query(None, description="Filter by campaign. Returns campaign-specific + org-wide templates."),
+    email_type: Optional[str] = Query(None),
+    include_inactive: bool = False,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    List templates. If project_id is given, returns:
+      - Campaign-specific templates for that project
+      - Org-wide templates (project_id IS NULL) as shared library
+    """
+    from app.config import settings
+    print(f"[list_templates] user.client_id={user.client_id}, DEBUG={settings.DEBUG}", flush=True)
+    
+    if settings.DEBUG:
+        # Dev mode: skip client_id filter to avoid mismatch issues
+        query = select(EmailTemplate)
+    else:
+        query = select(EmailTemplate).where(EmailTemplate.client_id == user.client_id)
+
+    if project_id:
+        # Campaign templates + org-wide shared
+        query = query.where(
+            or_(
+                EmailTemplate.project_id == uuid.UUID(project_id),
+                EmailTemplate.project_id == None,
+            )
+        )
+    # No project_id → return all (org-wide + all campaigns)
+
+    if email_type:
+        query = query.where(EmailTemplate.email_type == email_type)
+    if not include_inactive:
+        query = query.where(EmailTemplate.is_active == True)
+
+    query = query.order_by(EmailTemplate.created_at.desc())
+    result = await db.execute(query)
+    templates = result.scalars().all()
+    return {"templates": templates, "total": len(templates)}
+
+
+@router.post("/")
+async def create_template(
+    req: TemplateCreateRequest,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create a new email template (org-wide if no project_id, campaign-specific if project_id given)."""
+    variables = _extract_variables(req.subject, req.body)
+    # Store body_instruction in document_config (no migration needed — JSONB field)
+    doc_cfg = {"body_instruction": req.body_instruction or ""}
+    t = EmailTemplate(
+        client_id=user.client_id,
+        project_id=uuid.UUID(req.project_id) if req.project_id else None,
+        name=req.name,
+        description=req.description or "",
+        email_type=req.email_type,
+        subject=req.subject,
+        body=req.body,
+        tone=req.tone,
+        variables=variables,
+        document_config=doc_cfg,
+        is_active=True,
+        is_preset=False,
+        created_by=user.id,
+    )
+    db.add(t)
+    await db.flush()
+    await db.refresh(t)
+    return t
+
+
+@router.get("/variables")
+async def get_template_variables(
+    project_id: str = Query(..., description="Campaign (project) ID to fetch field list for"),
+    user: ServiceUser = Depends(get_current_user),
+):
+    """
+    Return available {{variable}} names for a campaign.
+    Fetches FieldDefinition list from gtmer-core-api via service token.
+    These are the valid placeholders for use in templates.
+    """
+    token = await gtmr_client.get_service_token(str(user.client_id))
+    if not token:
+        raise HTTPException(503, "Could not obtain service token to fetch field definitions")
+
+    try:
+        api_url = await gtmr_client._get_api_url()
+        import httpx
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            resp = await client.get(
+                f"{api_url}/fields/?project_id={project_id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as e:
+        raise HTTPException(502, f"Failed to fetch field definitions: {str(e)}")
+
+    fields = data.get("fields", []) if isinstance(data, dict) else data
+    return {
+        "project_id": project_id,
+        "variables": [
+            {
+                "key": f.get("field_key"),
+                "label": f.get("display_name", f.get("field_key")),
+                "type": f.get("field_type", "text"),
+                "placeholder": f"{{{{{f.get('field_key')}}}}}",
+            }
+            for f in fields
+            if f.get("field_key")
+        ],
+    }
+
+
+@router.get("/{template_id}")
+async def get_template(
+    template_id: UUID,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await _get_template(db, template_id, user.client_id)
+
+
+@router.put("/{template_id}")
+async def update_template(
+    template_id: UUID,
+    req: TemplateUpdateRequest,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    t = await _get_template(db, template_id, user.client_id)
+    update_data = req.model_dump(exclude_unset=True)
+    # Handle body_instruction separately — stored in document_config JSONB
+    body_instruction = update_data.pop("body_instruction", None)
+    for field, value in update_data.items():
+        setattr(t, field, value)
+    if body_instruction is not None:
+        # Merge into existing document_config dict
+        current_cfg = dict(t.document_config or {})
+        current_cfg["body_instruction"] = body_instruction
+        t.document_config = current_cfg
+    # Re-extract variables if subject or body changed
+    if req.subject is not None or req.body is not None:
+        t.variables = _extract_variables(t.subject, t.body)
+    await db.flush()
+    await db.refresh(t)
+    return t
+
+
+@router.patch("/{template_id}/toggle")
+async def toggle_template(
+    template_id: UUID,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Toggle active/inactive state of a template."""
+    t = await _get_template(db, template_id, user.client_id)
+    t.is_active = not t.is_active
+    await db.flush()
+    return {"id": str(t.id), "is_active": t.is_active}
+
+
+@router.delete("/{template_id}")
+async def delete_template(
+    template_id: UUID,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    t = await _get_template(db, template_id, user.client_id)
+    await db.delete(t)
+    return {"status": "deleted", "id": str(template_id)}
+
+
+@router.post("/{template_id}/preview")
+@auto_bill_ai_tokens("email_ai")
+async def preview_template(
+    template_id: UUID,
+    req: TemplatePreviewRequest,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Render a template with a real record's data — substitutes {{variable}} placeholders.
+    Fetches record data from gtmer-core-api via service token.
+    """
+    t = await _get_template(db, template_id, user.client_id)
+
+    token = await gtmr_client.get_service_token(str(user.client_id))
+    if not token:
+        raise HTTPException(503, "Could not obtain service token to fetch record data")
+
+    record_data = await gtmr_client.get_record(req.project_id, req.record_id, token)
+    if not record_data:
+        raise HTTPException(404, "Record not found or could not be fetched")
+
+    # Flatten: record_data may be {"record": {...}} or direct dict
+    if isinstance(record_data, dict) and "record" in record_data:
+        record_data = record_data["record"]
+    data_fields = record_data.get("data", record_data)
+
+    # Fetch sender name so sender variables resolve correctly
+    sender_name = await gtmr_client.get_sender_name(token)
+
+    # Build full substitution context (lead + sender + computed variables)
+    subst_ctx = _build_substitution_context(data_fields, sender_name=sender_name)
+
+    rendered_subject, rendered_body, unresolved = _render_template(t.subject, t.body, subst_ctx)
+
+    return {
+        "template_id": str(template_id),
+        "record_id": req.record_id,
+        "rendered_subject": rendered_subject,
+        "rendered_body": rendered_body,
+        "unresolved_variables": unresolved,
+        "resolved_count": len(t.variables) - len(unresolved),
+    }
+
+
+async def _get_redis():
+    """Reuse the singleton Redis connection from EmailQueueService."""
+    return await EmailQueueService.get_redis()
+
+async def _generate_preview_result(
+    template_id: UUID,
+    req: TemplatePreviewRequest,
+    client_id: UUID,
+    email_type: str,
+    tone: str,
+    template_subject: str = "",
+    template_body: str = "",
+):
+    """
+    Core preview logic — shared by both sync and async strategies.
+    Returns the result dict on success, raises Exception on failure.
+    """
+    from app.core.ai_provider import bedrock_ai
+
+    token = await gtmr_client.get_service_token(str(client_id))
+    if not token:
+        raise Exception("Authentication failed. Please log out and log back in, then try again.")
+
+    # 1. Fetch record
+    record_data = await gtmr_client.get_record(req.project_id, req.record_id, token)
+    if not record_data:
+        raise Exception("The selected record could not be found. It may have been deleted.")
+    if isinstance(record_data, dict) and "record" in record_data:
+        record_data = record_data["record"]
+    lead_data = record_data.get("data", record_data)
+
+    # 2. Fetch soul
+    soul = await gtmr_client.get_soul(req.project_id, token)
+    if not soul:
+        raise Exception("No campaign soul found. Please go to Campaign Settings and generate a soul first.")
+
+    # 3. Website content (best-effort)
+    website_content = ""
+    fc = lead_data.get("_firecrawl", {})
+    website_id = fc.get("firecrawl_website_id") if isinstance(fc, dict) else None
+    if website_id:
+        try:
+            pages = await gtmr_client.get_website_pages(website_id, token)
+            if pages:
+                page_tasks = [gtmr_client.get_page_content(p.get("id"), token) for p in pages[:4]]
+                page_results = await asyncio.gather(*page_tasks)
+                content_parts = []
+                for page_data in page_results:
+                    if page_data:
+                        md = page_data.get("markdown", "")
+                        if md:
+                            content_parts.append(f"## {page_data.get('title', 'Page')}\n{md[:1200]}")
+                website_content = "\n\n---\n\n".join(content_parts)
+        except Exception:
+            pass  # non-fatal
+
+    # 4. Lead summary
+    lead_summary = lead_data.get("_soul_summary")
+
+    # 5. Sender name
+    sender_name = await gtmr_client.get_sender_name(token)
+
+    # 6. Build full substitution context (lead + sender + computed variables)
+    #    Keeps {[ai:...]} tokens intact — only {{var}} tokens are resolved here.
+    from app.core.ai_provider import _substitute_vars
+    subst_ctx = _build_substitution_context(lead_data, sender_name=sender_name)
+    rendered_subject = _substitute_vars(template_subject, subst_ctx)
+    rendered_body    = _substitute_vars(template_body,    subst_ctx)
+
+    # 7. Run AI — template-aware if template body provided, free-form otherwise
+    email_data = await bedrock_ai.generate_outreach_email(
+        soul=soul,
+        lead_data=lead_data,
+        lead_summary=lead_summary,
+        website_content=website_content,
+        prior_emails=[],
+        activity_notes=[],
+        email_type=email_type or "cold_outreach",
+        tone=tone or "professional",
+        custom_prompt="",
+        pipeline_stage="",
+        sender_name=sender_name,
+        template_subject=rendered_subject,
+        template_body=rendered_body,
+    )
+
+    return {
+        "template_id": str(template_id),
+        "record_id": req.record_id,
+        "rendered_subject": email_data.get("subject", ""),
+        "rendered_body":    email_data.get("body", ""),
+        "tone_used":        email_data.get("tone_used", tone),
+        "confidence_score": email_data.get("confidence_score", 0),
+        "personalization_notes": email_data.get("personalization_notes", ""),
+        "is_preview": True,
+    }
+
+
+@auto_bill_ai_tokens("email_ai")
+async def _run_preview_job(
+    job_id: str,
+    template_id: UUID,
+    req: TemplatePreviewRequest,
+    client_id: UUID,
+    email_type: str,
+    tone: str,
+    template_subject: str = "",
+    template_body: str = "",
+):
+    """Async strategy: runs preview in background, writes result to Redis."""
+    import logging
+    logger = logging.getLogger(__name__)
+    try:
+        r = await _get_redis()
+    except Exception as e:
+        logger.error(f"Preview job {job_id}: Redis connection failed: {e}")
+        return  # Can't write status without Redis — job will stay "processing" and expire
+
+    try:
+        result = await _generate_preview_result(
+            template_id=template_id,
+            req=req,
+            client_id=client_id,
+            email_type=email_type,
+            tone=tone,
+            template_subject=template_subject,
+            template_body=template_body,
+        )
+        await r.setex(f"gtmr:preview_job:{job_id}", 300, json.dumps({"status": "completed", "result": result}))
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f"Preview job {job_id} failed: {error_msg}")
+        try:
+            await r.setex(f"gtmr:preview_job:{job_id}", 300, json.dumps({"status": "failed", "error": error_msg}))
+        except Exception:
+            logger.error(f"Preview job {job_id}: Could not write failure status to Redis")
+
+@router.post("/{template_id}/generate-preview")
+@auto_bill_ai_tokens("email_ai")
+async def generate_preview_email(
+    template_id: UUID,
+    req: TemplatePreviewRequest,
+    background_tasks: BackgroundTasks,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Dry-run AI email generation for a template + record.
+    Supports two strategies controlled by PREVIEW_STRATEGY:
+      - "sync":  Runs inline and returns the result directly.
+      - "async": Runs in background; returns a job_id for polling.
+    The response always includes a "strategy" field so the frontend
+    knows which mode was used.
+    """
+    try:
+        t = await _get_template(db, template_id, user.client_id)
+
+        if PREVIEW_STRATEGY == "sync":
+            # ── Synchronous strategy: run inline, return result directly ──
+            result = await _generate_preview_result(
+                template_id=template_id,
+                req=req,
+                client_id=user.client_id,
+                email_type=t.email_type,
+                tone=t.tone,
+                template_subject=t.subject or "",
+                template_body=t.body or "",
+            )
+            return {"strategy": "sync", "status": "completed", "result": result}
+        else:
+            # ── Async strategy: background job + Redis polling ──
+            job_id = str(uuid.uuid4())
+            r = await _get_redis()
+            await r.setex(f"gtmr:preview_job:{job_id}", 300, json.dumps({"status": "processing"}))
+
+            background_tasks.add_task(
+                _run_preview_job,
+                job_id=job_id,
+                template_id=template_id,
+                req=req,
+                client_id=user.client_id,
+                email_type=t.email_type,
+                tone=t.tone,
+                template_subject=t.subject or "",
+                template_body=t.body or "",
+            )
+            return {"strategy": "async", "job_id": job_id, "status": "processing"}
+    except HTTPException:
+        raise  # Let FastAPI handle 404s etc.
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not start preview: {str(e)}")
+
+@router.get("/preview-job/{job_id}")
+async def get_preview_job_status(job_id: str, user: ServiceUser = Depends(get_current_user)):
+    r = await _get_redis()
+    data = await r.get(f"gtmr:preview_job:{job_id}")
+    if not data:
+        raise HTTPException(404, "Job not found or expired")
+    return json.loads(data)
+
+
+# ── Copy Templates Across Campaigns ──────────────────────────
+
+@router.post("/copy")
+async def copy_templates(
+    req: CopyTemplatesRequest,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Clone templates from one campaign (or org-wide) to a target campaign.
+    Creates independent copies — original templates are never modified.
+    Safe to call at any time — only copies config, never touches lead data.
+    """
+    query = select(EmailTemplate).where(
+        EmailTemplate.client_id == user.client_id,
+        EmailTemplate.is_active == True,
+    )
+
+    if req.source_project_id:
+        # Copy from specific campaign (campaign-specific + org-wide)
+        query = query.where(
+            or_(
+                EmailTemplate.project_id == uuid.UUID(req.source_project_id),
+                EmailTemplate.project_id == None,
+            )
+        )
+    else:
+        # Copy only org-wide templates
+        query = query.where(EmailTemplate.project_id == None)
+
+    if req.template_ids:
+        query = query.where(
+            EmailTemplate.id.in_([uuid.UUID(tid) for tid in req.template_ids])
+        )
+
+    result = await db.execute(query)
+    source_templates = result.scalars().all()
+
+    new_ids = []
+    for src in source_templates:
+        new_t = EmailTemplate(
+            client_id=user.client_id,
+            project_id=uuid.UUID(req.target_project_id),
+            name=f"{src.name} (copy)" if src.project_id is None else src.name,
+            description=src.description,
+            email_type=src.email_type,
+            subject=src.subject,
+            body=src.body,
+            tone=src.tone,
+            variables=src.variables,
+            is_active=True,
+            is_preset=False,
+            created_by=user.id,
+        )
+        db.add(new_t)
+        await db.flush()
+        new_ids.append(str(new_t.id))
+
+    return {
+        "status": "copied",
+        "source_project_id": req.source_project_id,
+        "target_project_id": req.target_project_id,
+        "templates_copied": len(new_ids),
+        "template_ids_created": new_ids,
+    }

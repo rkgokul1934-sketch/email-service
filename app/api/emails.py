@@ -1,0 +1,591 @@
+"""
+Email Service - Email CRUD & Generation API
+"""
+import uuid
+import json
+from uuid import UUID
+from datetime import datetime
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.core.auth import get_current_user, ServiceUser
+from app.services.email_service import EmailService
+from app.services.email_queue_service import EmailQueueService
+from app.core.aop_billing import auto_bill_ai_tokens
+
+router = APIRouter(prefix="/api/emails", tags=["Emails"])
+
+REGENERATE_STRATEGY = "async"  # "sync" | "async"
+
+async def _get_redis():
+    return await EmailQueueService.get_redis()
+
+
+# ── Schemas ──
+
+class EmailGenerateRequest(BaseModel):
+    email_type: str = Field(default="cold_outreach")
+    tone: str = Field(default="professional")
+    custom_prompt: Optional[str] = None
+    custom_instructions: Optional[str] = None
+    body_instruction: Optional[str] = None
+    include_website_content: bool = True
+    include_activity_notes: bool = True
+    max_prior_emails: int = 10
+
+class EmailEditRequest(BaseModel):
+    subject: Optional[str] = None
+    body: Optional[str] = None
+
+class EmailStatusRequest(BaseModel):
+    status: str
+
+class EmailDraftResponse(BaseModel):
+    id: UUID
+    project_id: UUID
+    record_id: UUID
+    version: int
+    email_type: str
+    subject: str
+    body: str
+    tone: str
+    prompt: Optional[str] = None
+    status: str
+    ai_metadata: dict = {}
+    context_snapshot: dict = {}
+    sent_at: Optional[datetime] = None
+    created_by: Optional[UUID] = None
+    created_at: datetime
+    updated_at: datetime
+    opens: Optional[int] = 0
+    clicks: Optional[int] = 0
+    bounces: Optional[int] = 0
+    tracking_id: Optional[str] = None
+    visitor_location: Optional[dict] = None
+    send_status: Optional[str] = None
+    class Config:
+        from_attributes = True
+
+
+# ── Endpoints ──
+
+@router.get(
+    "/stats",
+    summary="Get all emails stats",
+)
+async def get_all_stats(
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await EmailService.get_all_emails_with_stats(
+        db, user.client_id, user.token,
+        page=1, page_size=1
+    )
+    return {"stats": res["stats"]}
+
+
+@router.get(
+    "/day-stats",
+    summary="Accurate email counts for a single calendar day (timezone-aware)",
+)
+async def get_day_stats(
+    target_date: str = Query(..., alias="date", description="Target date YYYY-MM-DD (in user's local timezone)"),
+    project_id: Optional[str] = Query(None, description="Optional project UUID"),
+    timezone: str = Query("UTC", description="IANA timezone name, e.g. 'Asia/Kolkata'"),
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Return the count of emails grouped by status for a specific calendar day.
+    Uses the authoritative timestamp field per status — no pagination limit, always accurate.
+      sent     → sent_at
+      approved → updated_at
+      rejected → updated_at
+      draft    → created_at
+    All timestamps are converted from UTC to the supplied `timezone` before date grouping.
+    """
+    from datetime import date as date_type
+    try:
+        d = date_type.fromisoformat(target_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
+    pid = UUID(project_id) if project_id else None
+    stats = await EmailService.get_day_stats(db, user.client_id, d, pid, timezone)
+    return {"date": target_date, **stats}
+
+
+@router.get(
+    "/range-stats",
+    summary="Accurate per-day email counts for a date range (timezone-aware)",
+)
+async def get_range_stats(
+    start_date: str = Query(..., description="Start date YYYY-MM-DD"),
+    end_date: str = Query(..., description="End date YYYY-MM-DD"),
+    project_id: Optional[str] = Query(None, description="Optional project UUID"),
+    timezone: str = Query("UTC", description="IANA timezone name, e.g. 'Asia/Kolkata'"),
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Return per-day accurate email stats for a date range.
+    Every day in the range is included (even zero-count days) via generate_series.
+    Range is capped at 365 days.
+    """
+    from datetime import date as date_type
+    try:
+        s = date_type.fromisoformat(start_date)
+        e = date_type.fromisoformat(end_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
+    if (e - s).days > 365:
+        raise HTTPException(status_code=400, detail="Date range cannot exceed 365 days")
+    if s > e:
+        raise HTTPException(status_code=400, detail="start_date must be <= end_date")
+    pid = UUID(project_id) if project_id else None
+    stats = await EmailService.get_range_stats(db, user.client_id, s, e, pid, timezone)
+    return stats
+
+
+@router.get(
+    "/day-emails",
+    summary="Accurate per-day paginated email list matching day-stats",
+)
+async def get_day_emails(
+    target_date: str = Query(..., alias="date", description="Target date YYYY-MM-DD"),
+    status: Optional[str] = Query(None, description="Optional status filter"),
+    project_id: Optional[str] = Query(None, description="Optional project UUID"),
+    timezone: str = Query("UTC", description="IANA timezone name"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from datetime import date as date_type
+    try:
+        d = date_type.fromisoformat(target_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
+    pid = UUID(project_id) if project_id else None
+    return await EmailService.get_day_emails(
+        db=db,
+        client_id=user.client_id,
+        target_date=d,
+        project_id=pid,
+        status=status,
+        timezone_name=timezone,
+        page=page,
+        page_size=page_size,
+        token=user.token,
+    )
+
+
+@router.get(
+    "/all",
+    summary="List all emails across projects with tracking stats",
+)
+async def list_all_emails(
+    status: Optional[str] = None,
+    email_type: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 50,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get a paginated list of all emails generated by this client."""
+    result = await EmailService.get_all_emails_with_stats(
+        db, user.client_id, user.token,
+        project_id=None,
+        status=status, email_type=email_type,
+        page=page, page_size=page_size
+    )
+    return result
+
+@router.get(
+    "/project/{project_id}",
+    summary="List all emails for a specific project with tracking stats",
+)
+async def list_project_emails(
+    project_id: UUID,
+    status: Optional[str] = None,
+    email_type: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 50,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get a paginated list of emails generated for a specific project."""
+    try:
+        result = await EmailService.get_all_emails_with_stats(
+            db, user.client_id, user.token,
+            project_id=project_id,
+            status=status, email_type=email_type,
+            page=page, page_size=page_size
+        )
+        return result
+    except Exception as e:
+        import traceback
+        return {"error": str(e), "traceback": traceback.format_exc()}
+
+@router.get(
+    "/project/{project_id}/stats",
+    summary="Get emails stats for a specific project",
+)
+async def get_project_stats(
+    project_id: UUID,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        res = await EmailService.get_all_emails_with_stats(
+            db, user.client_id, user.token,
+            project_id=project_id,
+            page=1, page_size=1
+        )
+        return {"stats": res["stats"]}
+    except Exception as e:
+        import traceback
+        return {"error": str(e), "traceback": traceback.format_exc()}
+
+@router.post("/projects/{project_id}/records/{record_id}/emails")
+@auto_bill_ai_tokens("email_ai")
+async def generate_email(
+    project_id: UUID, record_id: UUID,
+    req: EmailGenerateRequest,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        result = await EmailService.generate_email(
+            db, project_id, user.client_id, record_id, user.id,
+            token=user.token,
+            email_type=req.email_type, tone=req.tone,
+            custom_prompt=req.custom_prompt or req.custom_instructions or "",
+            body_instruction=req.body_instruction or "",
+            include_website_content=req.include_website_content,
+            include_activity_notes=req.include_activity_notes,
+            max_prior_emails=req.max_prior_emails,
+        )
+        return {
+            "email": EmailDraftResponse.model_validate(result["email"]),
+            "credits_consumed": result["credits_consumed"],
+            "context_summary": result["context_summary"],
+        }
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/projects/{project_id}/records/{record_id}/emails")
+async def list_emails(
+    project_id: UUID, record_id: UUID,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await EmailService.list_emails(db, project_id, user.client_id, record_id)
+    return {
+        "emails": [EmailDraftResponse.model_validate(e) for e in result["emails"]],
+        "total": result["total"],
+        "record_id": result["record_id"],
+    }
+
+
+@router.get("/{email_id}")
+@router.get("/projects/{project_id}/records/{record_id}/emails/{email_id}")
+async def get_email(
+    email_id: UUID,
+    project_id: Optional[UUID] = None,
+    record_id: Optional[UUID] = None,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    draft = await EmailService.get_email(db, email_id, user.client_id)
+    if not draft:
+        raise HTTPException(404, "Email draft not found")
+    return EmailDraftResponse.model_validate(draft)
+
+
+@router.patch("/{email_id}")
+@router.patch("/projects/{project_id}/records/{record_id}/emails/{email_id}")
+async def edit_email(
+    email_id: UUID,
+    req: EmailEditRequest,
+    project_id: Optional[UUID] = None,
+    record_id: Optional[UUID] = None,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        draft = await EmailService.get_email(db, email_id, user.client_id)
+        if not draft:
+            raise HTTPException(404, "Email draft not found")
+        if draft.status not in ("draft", "approved"):
+            raise HTTPException(400, "Can only edit draft or approved emails")
+        if req.subject is not None:
+            draft.subject = req.subject
+        if req.body is not None:
+            draft.body = req.body
+        await db.flush()
+        return EmailDraftResponse.model_validate(draft)
+    except Exception as e:
+        import traceback
+        error_trace = traceback.format_exc()
+        logger.error(f"Error fetching emails for project {project_id}: {error_trace}")
+        return {"error": str(e), "traceback": error_trace}
+
+
+@router.patch("/{email_id}/status")
+@router.patch("/projects/{project_id}/records/{record_id}/emails/{email_id}/status")
+async def update_status(
+    email_id: UUID,
+    req: EmailStatusRequest,
+    project_id: Optional[UUID] = None,
+    record_id: Optional[UUID] = None,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        draft = await EmailService.update_status(db, email_id, user.client_id, req.status, token=user.token)
+        return EmailDraftResponse.model_validate(draft)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@auto_bill_ai_tokens("email_ai")
+async def _run_regenerate_job(
+    job_id: str,
+    project_id: UUID,
+    client_id: UUID,
+    record_id: UUID,
+    user_id: UUID,
+    old_email_id: UUID,
+    token: str,
+    email_type: str,
+    tone: str,
+    custom_prompt: str,
+    body_instruction: str,
+    include_website_content: bool,
+    include_activity_notes: bool,
+):
+    import logging
+    logger = logging.getLogger("email_regenerate_job")
+    try:
+        from app.database import AsyncSessionFactory
+        async with AsyncSessionFactory() as db:
+            result = await EmailService.generate_email(
+                db=db,
+                project_id=project_id,
+                client_id=client_id,
+                record_id=record_id,
+                user_id=user_id,
+                token=token,
+                email_type=email_type,
+                tone=tone,
+                custom_prompt=custom_prompt,
+                body_instruction=body_instruction,
+                include_website_content=include_website_content,
+                include_activity_notes=include_activity_notes,
+            )
+            
+            # Delete the old draft only after successful generation
+            if old_email_id:
+                old = await EmailService.get_email(db, old_email_id, client_id)
+                if old:
+                    await db.delete(old)
+                    
+            await db.commit()
+            draft = result["email"]
+            r = await _get_redis()
+            await r.setex(
+                f"gtmr:regen_job:{job_id}",
+                300,
+                json.dumps({
+                    "status": "completed",
+                    "email_id": str(draft.id),
+                    "email": {
+                        "id": str(draft.id),
+                        "project_id": str(draft.project_id),
+                        "record_id": str(draft.record_id),
+                        "version": draft.version,
+                        "email_type": draft.email_type,
+                        "subject": draft.subject,
+                        "body": draft.body,
+                        "tone": draft.tone,
+                        "prompt": draft.prompt,
+                        "status": draft.status,
+                        "ai_metadata": draft.ai_metadata,
+                        "context_snapshot": draft.context_snapshot,
+                        "sent_at": draft.sent_at.isoformat() if draft.sent_at else None,
+                        "created_by": str(draft.created_by) if draft.created_by else None,
+                    },
+                    "credits_consumed": result["credits_consumed"],
+                    "context_summary": result["context_summary"],
+                })
+            )
+    except Exception as e:
+        logger.error(f"Regenerate job failed: {e}", exc_info=True)
+        r = await _get_redis()
+        await r.setex(
+            f"gtmr:regen_job:{job_id}",
+            300,
+            json.dumps({
+                "status": "failed",
+                "error": str(e),
+            })
+        )
+
+
+@router.post("/projects/{project_id}/records/{record_id}/emails/{email_id}/regenerate")
+@auto_bill_ai_tokens("email_ai")
+async def regenerate_email(
+    project_id: UUID, record_id: UUID, email_id: UUID,
+    req: EmailGenerateRequest,
+    background_tasks: BackgroundTasks,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Regenerate an email — deletes the old draft and creates a new one in its place."""
+    try:
+        # Delete the old draft
+        old = await EmailService.get_email(db, email_id, user.client_id)
+        if not old:
+            raise HTTPException(404, "Email draft not found")
+        if old.status == "sent":
+            raise HTTPException(400, "Cannot regenerate sent emails")
+
+
+        if REGENERATE_STRATEGY == "sync":
+            result = await EmailService.generate_email(
+                db, project_id, user.client_id, record_id, user.id,
+                token=user.token,
+                email_type=req.email_type, tone=req.tone,
+                custom_prompt=req.custom_prompt or "",
+                body_instruction=req.body_instruction or "",
+                include_website_content=req.include_website_content,
+                include_activity_notes=req.include_activity_notes,
+            )
+            # Delete old draft after successful generation
+            await db.delete(old)
+            await db.commit()
+            return {
+                "strategy": "sync",
+                "email": EmailDraftResponse.model_validate(result["email"]),
+                "credits_consumed": result["credits_consumed"],
+                "context_summary": result["context_summary"],
+            }
+        else:
+            job_id = str(uuid.uuid4())
+            r = await _get_redis()
+            await r.setex(f"gtmr:regen_job:{job_id}", 300, json.dumps({"status": "processing"}))
+
+            background_tasks.add_task(
+                _run_regenerate_job,
+                job_id=job_id,
+                project_id=project_id,
+                client_id=user.client_id,
+                record_id=record_id,
+                user_id=user.id,
+                old_email_id=email_id,
+                token=user.token,
+                email_type=req.email_type,
+                tone=req.tone,
+                custom_prompt=req.custom_prompt or "",
+                body_instruction=req.body_instruction or "",
+                include_website_content=req.include_website_content,
+                include_activity_notes=req.include_activity_notes,
+            )
+            return {"strategy": "async", "job_id": job_id, "status": "processing"}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/{email_id}/regenerate")
+@auto_bill_ai_tokens("email_ai")
+async def regenerate_email_shorthand(
+    email_id: UUID,
+    req: EmailGenerateRequest,
+    background_tasks: BackgroundTasks,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Regenerate an email draft by email_id directly, resolving project_id and record_id from the existing draft."""
+    try:
+        # Delete the old draft
+        old = await EmailService.get_email(db, email_id, user.client_id)
+        if not old:
+            raise HTTPException(404, "Email draft not found")
+        if old.status == "sent":
+            raise HTTPException(400, "Cannot regenerate sent emails")
+        
+        project_id = old.project_id
+        record_id = old.record_id
+
+
+        if REGENERATE_STRATEGY == "sync":
+            result = await EmailService.generate_email(
+                db, project_id, user.client_id, record_id, user.id,
+                token=user.token,
+                email_type=req.email_type, tone=req.tone,
+                custom_prompt=req.custom_prompt or "",
+                body_instruction=req.body_instruction or "",
+                include_website_content=req.include_website_content,
+                include_activity_notes=req.include_activity_notes,
+            )
+            # Delete old draft after successful generation
+            await db.delete(old)
+            await db.commit()
+            return {
+                "strategy": "sync",
+                "email": EmailDraftResponse.model_validate(result["email"]),
+                "credits_consumed": result["credits_consumed"],
+                "context_summary": result["context_summary"],
+            }
+        else:
+            job_id = str(uuid.uuid4())
+            r = await _get_redis()
+            await r.setex(f"gtmr:regen_job:{job_id}", 300, json.dumps({"status": "processing"}))
+
+            background_tasks.add_task(
+                _run_regenerate_job,
+                job_id=job_id,
+                project_id=project_id,
+                client_id=user.client_id,
+                record_id=record_id,
+                user_id=user.id,
+                old_email_id=email_id,
+                token=user.token,
+                email_type=req.email_type,
+                tone=req.tone,
+                custom_prompt=req.custom_prompt or "",
+                body_instruction=req.body_instruction or "",
+                include_website_content=req.include_website_content,
+                include_activity_notes=req.include_activity_notes,
+            )
+            return {"strategy": "async", "job_id": job_id, "status": "processing"}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/regenerate-job/{job_id}")
+async def get_regenerate_job_status(job_id: str, user: ServiceUser = Depends(get_current_user)):
+    r = await _get_redis()
+    data = await r.get(f"gtmr:regen_job:{job_id}")
+    if not data:
+        raise HTTPException(404, "Job not found or expired")
+    return json.loads(data)
+@router.delete("/{email_id}")
+@router.delete("/projects/{project_id}/records/{record_id}/emails/{email_id}")
+async def delete_email(
+    email_id: UUID,
+    project_id: Optional[UUID] = None,
+    record_id: Optional[UUID] = None,
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        await EmailService.delete_email(db, email_id, user.client_id)
+        return {"status": "deleted"}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
