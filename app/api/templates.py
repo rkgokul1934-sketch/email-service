@@ -122,18 +122,21 @@ def _build_substitution_context(lead_data: dict, sender_name: str = "") -> dict:
     ctx.setdefault("sender_last_name",  sender_last)
 
     # ── Recipient / lead name helpers ─────────────────────────────────
+    from app.core.ai_provider import build_recipient_greeting
     lead_name = (
         lead_data.get("name") or
         lead_data.get("contact_name") or
         lead_data.get("first_name") or ""
     ).strip()
-    lead_first = lead_name.split()[0] if lead_name else "there"
+    if lead_name.lower() == "there":
+        lead_name = ""
+    lead_first, computed_greeting = build_recipient_greeting(ctx)
     lead_last  = lead_name.split()[-1] if len(lead_name.split()) > 1 else ""
 
     ctx.setdefault("recipient_first_name", lead_first)
     ctx.setdefault("recipient_last_name",  lead_last)
     ctx.setdefault("recipient_name",       lead_name or "there")
-    ctx.setdefault("greeting",             f"Hi {lead_first},")   # computed greeting shorthand
+    ctx["greeting"] = computed_greeting   # prefer person name, else company team, else Hi there,
 
     # ── Company URL variables ──────────────────────────────────────────
     company_website = ctx.get("website") or ""
@@ -428,11 +431,10 @@ async def _resolve_preview_context(
 
     if local_lead:
         full_name = (local_lead.name or "").strip()
-        first_name = full_name.split()[0] if full_name else "there"
+        first_name = full_name.split()[0] if full_name else ""
         lead_data = {
-            "name": full_name or "there",
+            "name": full_name,
             "first_name": first_name,
-            "greeting": f"Hi {first_name},",
             "email": local_lead.email,
             "company_name": local_lead.company_name,
             "country": local_lead.country,

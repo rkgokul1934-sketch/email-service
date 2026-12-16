@@ -253,12 +253,15 @@ class EmailService:
                 or soul.get("project_name")
                 or ""
             )
-            # Recipient name helpers
+            # Recipient greeting & name helpers (person first name -> company team -> there)
+            from app.core.ai_provider import build_recipient_greeting
             lead_name = (
                 lead_data.get("name") or lead_data.get("contact_name") or
                 lead_data.get("first_name") or ""
             ).strip()
-            lead_first = lead_name.split()[0] if lead_name else "there"
+            lead_first, computed_greeting = build_recipient_greeting(
+                {**lead_data, "company_name": company_name_val}
+            )
             # Extract company URLs from soul / settings
             company_urls = soul.get("company_urls") or {}
             main_website = company_urls.get("website") or soul.get("website_url") or ""
@@ -281,7 +284,7 @@ class EmailService:
                 # Recipient helpers
                 "recipient_first_name": lead_first,
                 "recipient_name":        lead_name or "there",
-                "greeting":              f"Hi {lead_first},",
+                "greeting":              computed_greeting,
                 # Company URL variables
                 "demo_url":              demo_url,
                 "pricing_url":           pricing_url,

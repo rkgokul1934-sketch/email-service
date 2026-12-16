@@ -315,6 +315,29 @@ class TestStandaloneMode(unittest.TestCase):
         self.assertEqual(out.count("Best,"), 1)
         self.assertNotIn("gokul", out)
 
+    def test_greeting_prefers_person_name_then_company_team_then_there(self):
+        from app.api.templates import _build_substitution_context
+        from app.core.ai_provider import build_recipient_greeting
+
+        self.assertEqual(
+            build_recipient_greeting({"name": "Raji Kumar", "company_name": "Tech"}),
+            ("Raji", "Hi Raji,"),
+        )
+        self.assertEqual(
+            build_recipient_greeting({"name": "", "company_name": "Health Call Clinic"}),
+            ("there", "Hi Health Call Clinic team,"),
+        )
+        self.assertEqual(
+            build_recipient_greeting({"name": "", "company_name": "RSN Finance Consultancy | Accounting firms in Dubai"}),
+            ("there", "Hi RSN Finance Consultancy team,"),
+        )
+        self.assertEqual(
+            build_recipient_greeting({"name": "", "company_name": ""}),
+            ("there", "Hi there,"),
+        )
+        ctx = _build_substitution_context({"name": "", "company_name": "Peniel Technology LLC"})
+        self.assertEqual(ctx["greeting"], "Hi Peniel Technology LLC team,")
+
     def test_documents_upload_and_templates_preview_work_locally(self):
         import io
         from app.models.email_template import EmailTemplate

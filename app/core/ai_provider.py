@@ -140,6 +140,7 @@ def _post_process_body(
     lead_first_name: str,
     sender_first_name: str,
     sender_company: str,
+    greeting_line: str = "",
 ) -> str:
     """
     Safety-net post-processor applied to the fully assembled email body.
@@ -153,8 +154,8 @@ def _post_process_body(
     # Check for greeting (any line starting with Hi/Hello/Dear near the top)
     first_500 = body[:500].lower()
     has_greeting = any(first_500.lstrip().startswith(g) for g in ("hi ", "hello ", "dear "))
-    if not has_greeting and lead_first_name:
-        body = f"Hi {lead_first_name},\n\n{body}"
+    if not has_greeting and (greeting_line or lead_first_name):
+        body = f"{greeting_line or f'Hi {lead_first_name},'}\n\n{body}"
 
     # Check for sign-off block near the end (last 200 chars)
     last_200 = body[-200:].lower()
@@ -182,6 +183,34 @@ def _post_process_body(
 
 
 _ARTICLES = {'the', 'a', 'an', 'our', 'my', 'your', 'their', 'this', 'that'}
+
+
+def build_recipient_greeting(lead_data: Optional[Dict[str, Any]]) -> tuple[str, str]:
+    """Return (lead_first, greeting) preferring person first name, then company team, else 'there'."""
+    data = lead_data or {}
+    raw_name = (
+        data.get("name")
+        or data.get("contact_name")
+        or data.get("first_name")
+        or data.get("contact_person")
+        or ""
+    ).strip()
+    if raw_name and raw_name.lower() != "there":
+        first = raw_name.split()[0]
+        return first, f"Hi {first},"
+
+    raw_company = (
+        data.get("company_name")
+        or data.get("company")
+        or data.get("column00")
+        or ""
+    ).strip()
+    if raw_company:
+        clean_company = raw_company.split(" | ")[0].strip()
+        if clean_company:
+            return "there", f"Hi {clean_company} team,"
+
+    return "there", "Hi there,"
 
 
 def _split_sender_name(full_name: str) -> tuple:
@@ -636,9 +665,8 @@ Return ONLY a valid JSON object with no surrounding text or markdown:
                   f"Do NOT repeat the same angles or re-introduce the sender from scratch.\n"
             )
 
-        # Lead first name for greeting awareness
-        lead_name = lead_data.get("name") or lead_data.get("contact_name") or ""
-        lead_first = lead_name.split()[0] if lead_name.strip() else "there"
+        # Lead greeting awareness (prefer person name, else company team)
+        lead_first, computed_greeting = build_recipient_greeting(lead_data)
 
         # Delimiter markers for output format
         fill_markers = '\n'.join(
@@ -676,7 +704,7 @@ BODY:
 
 ═══ WHAT TO WRITE IN EACH PLACEHOLDER ═══
 Each placeholder is a specific section of this email. Write ACTUAL email copy, not descriptions.
-The template already handles the greeting (Hi {lead_first},) and the sender sign-off. Your job is the CONTENT blocks only.
+The template already handles the greeting ({computed_greeting}) and the sender sign-off. Your job is the CONTENT blocks only.
 
 CRITICAL SCOPING RULE: Each placeholder below has its own rules. These rules are STRICTLY SCOPED to that placeholder only. You MUST NOT apply the rule of FILL_1 to FILL_2, or FILL_2 to FILL_3, etc. Each block is independent.
 
@@ -733,6 +761,7 @@ Nothing else. No explanation, no JSON, no markdown outside of **bold** for empha
             lead_first_name=lead_first,
             sender_first_name=sender_first,
             sender_company=sender_company,
+            greeting_line=computed_greeting,
         )
 
         # Final scrub: remove any FILL_N / <<<>>> artifacts the LLM left behind
