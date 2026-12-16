@@ -225,6 +225,19 @@ export async function renderPolicy(container) {
         </div>
         <div class="form-group"><label>Start Time</label><input id="pw-start" type="time" value="09:00" step="60" /></div>
         <div class="form-group"><label>End Time</label><input id="pw-end" type="time" value="18:00" step="60" /></div>
+        <label class="checkbox-row" style="grid-column:1 / -1">
+          <input id="pw-auto-ref" type="checkbox" checked />
+          Auto-update Start/End times from Indian Time (IST) when Timezone changes
+        </label>
+        <div class="form-group"><label>IST Reference Start (Asia/Kolkata)</label><input id="pw-ref-start" type="time" value="09:00" step="60" /></div>
+        <div class="form-group"><label>IST Reference End (Asia/Kolkata)</label><input id="pw-ref-end" type="time" value="18:00" step="60" /></div>
+        <div class="form-group">
+          <label>Quick IST Presets</label>
+          <div class="actions-row">
+            <button id="pw-preset-96" type="button" class="btn btn-sm">9–6 IST</button>
+            <button id="pw-preset-126" type="button" class="btn btn-sm">12–6 IST</button>
+          </div>
+        </div>
         <div id="pw-tz-preview" class="stat-sub" style="grid-column:1 / -1"></div>
         <div class="form-group" style="grid-column:1 / -1">
           <label>Allowed Sending Days</label>
@@ -314,12 +327,31 @@ export async function renderPolicy(container) {
     }
   }
 
+  function applyReferenceToSelectedTimezone() {
+    const tz = tzSel.value || "Asia/Kolkata";
+    const refStart = formatHHMM(document.getElementById("pw-ref-start").value, 9);
+    const refEnd = formatHHMM(document.getElementById("pw-ref-end").value, 18);
+    const selOff = getTzOffsetMinutes(tz);
+    const istOff = getTzOffsetMinutes("Asia/Kolkata");
+    if (selOff !== null && istOff !== null) {
+      const diff = selOff - istOff;
+      document.getElementById("pw-start").value = shiftHHMM(refStart, diff);
+      document.getElementById("pw-end").value = shiftHHMM(refEnd, diff);
+    }
+    updateWindowPreview();
+  }
+
   function updateWindowPreview() {
     const el = document.getElementById("pw-tz-preview");
     if (!el) return;
     const tz = tzSel.value || "Asia/Kolkata";
     const startStr = formatHHMM(document.getElementById("pw-start").value, 9);
     const endStr = formatHHMM(document.getElementById("pw-end").value, 18);
+    const overnight = startStr > endStr ? " (overnight — continues next day)" : "";
+    const rcptTzEl = document.getElementById("pd-recip-tz");
+    const rcptNote = rcptTzEl && rcptTzEl.checked
+      ? ' · Note: "Use Recipient Timezone Window" is ON (multi-country leads evaluate these hours in each lead\'s timezone; uncheck it to enforce this exact shift globally).'
+      : " · Fixed global shift (independent of server location).";
     try {
       const nowInTz = new Intl.DateTimeFormat("en-GB", {
         timeZone: tz,
@@ -328,23 +360,45 @@ export async function renderPolicy(container) {
         minute: "2-digit",
         hour12: false,
       }).format(new Date());
-      const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
       const selOff = getTzOffsetMinutes(tz);
-      const locOff = getTzOffsetMinutes(localTz);
-      let convText = "";
-      if (selOff !== null && locOff !== null && localTz !== tz) {
-        const diff = locOff - selOff;
-        convText = ` · Equivalent in your local timezone (${localTz}): ${shiftHHMM(startStr, diff)} – ${shiftHHMM(endStr, diff)}`;
+      const istOff = getTzOffsetMinutes("Asia/Kolkata");
+      let istText = "";
+      if (selOff !== null && istOff !== null && tz !== "Asia/Kolkata") {
+        const diff = istOff - selOff;
+        istText = ` (= ${shiftHHMM(startStr, diff)} – ${shiftHHMM(endStr, diff)} IST)`;
       }
-      el.textContent = `Current time in ${tz}: ${nowInTz} · Active window: ${startStr} – ${endStr}${convText}`;
+      el.textContent = `Current time in ${tz}: ${nowInTz} · Active window: ${startStr} – ${endStr}${overnight}${istText}${rcptNote}`;
     } catch (_) {
-      el.textContent = `Active window: ${startStr} – ${endStr} (${tz})`;
+      el.textContent = `Active window: ${startStr} – ${endStr}${overnight} (${tz})${rcptNote}`;
     }
   }
 
-  tzSel.addEventListener("change", updateWindowPreview);
+  tzSel.addEventListener("change", () => {
+    if (document.getElementById("pw-auto-ref").checked) {
+      applyReferenceToSelectedTimezone();
+    } else {
+      updateWindowPreview();
+    }
+  });
+  document.getElementById("pw-ref-start").addEventListener("input", () => {
+    if (document.getElementById("pw-auto-ref").checked) applyReferenceToSelectedTimezone();
+  });
+  document.getElementById("pw-ref-end").addEventListener("input", () => {
+    if (document.getElementById("pw-auto-ref").checked) applyReferenceToSelectedTimezone();
+  });
+  document.getElementById("pw-preset-96").addEventListener("click", () => {
+    document.getElementById("pw-ref-start").value = "09:00";
+    document.getElementById("pw-ref-end").value = "18:00";
+    applyReferenceToSelectedTimezone();
+  });
+  document.getElementById("pw-preset-126").addEventListener("click", () => {
+    document.getElementById("pw-ref-start").value = "12:00";
+    document.getElementById("pw-ref-end").value = "18:00";
+    applyReferenceToSelectedTimezone();
+  });
   document.getElementById("pw-start").addEventListener("input", updateWindowPreview);
   document.getElementById("pw-end").addEventListener("input", updateWindowPreview);
+  document.getElementById("pd-recip-tz").addEventListener("change", updateWindowPreview);
 
   let currentPolicy = {};
 
@@ -394,8 +448,12 @@ export async function renderPolicy(container) {
     });
 
     const win0 = Array.isArray(sws.windows) && sws.windows.length ? sws.windows[0] : {};
+    const baseRef = sws.base_reference || {};
     document.getElementById("pw-en").checked = Boolean(sw.enabled || sws.enabled);
     setTimezoneValue(sws.timezone || sw.timezone || "Asia/Kolkata");
+    document.getElementById("pw-auto-ref").checked = baseRef.auto_convert !== false;
+    document.getElementById("pw-ref-start").value = formatHHMM(baseRef.start, 9);
+    document.getElementById("pw-ref-end").value = formatHHMM(baseRef.end, 18);
     document.getElementById("pw-start").value = formatHHMM(win0.start, sw.start_hour ?? 9);
     document.getElementById("pw-end").value = formatHHMM(win0.end, sw.end_hour ?? 18);
     updateWindowPreview();
@@ -509,6 +567,12 @@ export async function renderPolicy(container) {
       timezone: tz,
       excluded_dates: exclDates,
       windows: [{ days: winDays, start: startStr, end: endStr }],
+      base_reference: {
+        auto_convert: document.getElementById("pw-auto-ref").checked,
+        timezone: "Asia/Kolkata",
+        start: formatHHMM(document.getElementById("pw-ref-start").value, 9),
+        end: formatHHMM(document.getElementById("pw-ref-end").value, 18),
+      },
     };
     base.rate_limits = {
       ...(base.rate_limits || {}),

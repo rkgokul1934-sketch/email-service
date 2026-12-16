@@ -50,6 +50,12 @@ DEFAULT_POLICY = {
         "timezone": "Asia/Kolkata",
         "excluded_dates": [],
         "windows": [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:00", "end": "18:00"}],
+        "base_reference": {
+            "auto_convert": True,
+            "timezone": "Asia/Kolkata",
+            "start": "09:00",
+            "end": "18:00",
+        },
     },
     "rate_limits": {
         "max_emails_per_day": 0,

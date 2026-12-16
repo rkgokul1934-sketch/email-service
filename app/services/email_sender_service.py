@@ -180,21 +180,29 @@ class EmailSenderService:
         now = datetime.now(tz)
         day_name = now.strftime("%a").lower()  # "mon", "tue", ...
 
-        # Excluded dates
+        # Excluded dates & day/minute-precision checks (supports overnight windows)
         excluded = sw.get("excluded_dates", [])
         today_str = now.strftime("%Y-%m-%d")
-        if today_str in excluded:
-            return False
-
-        # Day and minute-precision time checks
-        if day_name not in days:
-            return False
         now_min = now.hour * 60 + now.minute
+
         if start_min < end_min:
+            if today_str in excluded:
+                return False
+            if day_name not in days:
+                return False
             if not (start_min <= now_min < end_min):
                 return False
         elif start_min > end_min:
-            if not (now_min >= start_min or now_min < end_min):
+            if now_min >= start_min:
+                if today_str in excluded or day_name not in days:
+                    return False
+            elif now_min < end_min:
+                prev_dt = now - timedelta(days=1)
+                prev_day = prev_dt.strftime("%a").lower()
+                prev_date_str = prev_dt.strftime("%Y-%m-%d")
+                if prev_date_str in excluded or prev_day not in days:
+                    return False
+            else:
                 return False
         else:
             return False

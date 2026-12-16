@@ -676,6 +676,48 @@ class TestStandaloneMode(unittest.TestCase):
             _FakeDateTime.fake_now = dubai.localize(datetime(2026, 12, 16, 16, 30))  # Wed 16:30 Dubai
             self.assertFalse(EmailSenderService._is_within_sending_window(policy))
 
+    def test_sending_window_overnight_rollover(self):
+        from datetime import datetime
+        import pytz
+        from app.services.email_sender_service import EmailSenderService
+
+        ny = pytz.timezone("America/New_York")
+        policy = {
+            "sending_windows": {
+                "enabled": True,
+                "timezone": "America/New_York",
+                "excluded_dates": ["2026-12-25"],
+                "windows": [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "22:30", "end": "07:30"}],
+            }
+        }
+
+        class _FakeDateTime(datetime):
+            fake_now = None
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fake_now.astimezone(tz) if tz else cls.fake_now
+
+        with patch("app.services.email_sender_service.datetime", _FakeDateTime):
+            # Friday 23:00 EST -> allowed; Saturday 03:00 EST (Friday night tail) -> allowed
+            _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 18, 23, 0))
+            self.assertTrue(EmailSenderService._is_within_sending_window(policy))
+            _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 19, 3, 0))
+            self.assertTrue(EmailSenderService._is_within_sending_window(policy))
+            _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 19, 7, 30))
+            self.assertFalse(EmailSenderService._is_within_sending_window(policy))
+            # Saturday 23:00 & Monday 03:00 (Sunday night disabled) -> blocked
+            _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 19, 23, 0))
+            self.assertFalse(EmailSenderService._is_within_sending_window(policy))
+            _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 21, 3, 0))
+            self.assertFalse(EmailSenderService._is_within_sending_window(policy))
+            # Monday 22:30 EST -> allowed
+            _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 21, 22, 30))
+            self.assertTrue(EmailSenderService._is_within_sending_window(policy))
+            # Tail of excluded Friday (2026-12-25 23:00 -> Sat 2026-12-26 03:00) -> blocked
+            _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 26, 3, 0))
+            self.assertFalse(EmailSenderService._is_within_sending_window(policy))
+
 
 if __name__ == "__main__":
     unittest.main()
