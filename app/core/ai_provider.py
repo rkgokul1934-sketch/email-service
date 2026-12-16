@@ -160,7 +160,14 @@ def _post_process_body(
     last_200 = body[-200:].lower()
     sender_first_lower = sender_first_name.lower().strip() if sender_first_name else ""
     company_lower = sender_company.lower().strip() if sender_company else ""
-    has_signoff = (sender_first_lower and sender_first_lower in last_200) or \
+    has_closing_line = bool(
+        re.search(
+            r"(?im)^\s*(?:best|regards|warm regards|kind regards|thanks|thank you|cheers|warmly|sincerely|best regards)\b[,!]?\s*$",
+            last_200,
+        )
+    )
+    has_signoff = has_closing_line or \
+                  (sender_first_lower and sender_first_lower in last_200) or \
                   (company_lower and company_lower in last_200) or \
                   any(last_200.rstrip().endswith(w) for w in ("best", "regards", "thanks", "cheers", "warmly"))
     if not has_signoff:
@@ -686,6 +693,7 @@ CRITICAL SCOPING RULE: Each placeholder below has its own rules. These rules are
 8. NEVER write any sign-offs, greetings, "Best,", sender names, or company names in the content blocks. The scaffold template handles these — you must not duplicate them.
 9. NEVER start a block with "I" or "We" — lead with the recipient's context or pain point.
 10. Apply the GLOBAL BODY INSTRUCTION (if given above) as an overarching tone/style guide for all blocks combined.
+11. ONLY cite numbers, ratings, review counts, and capabilities explicitly present in LEAD CRM DATA, COMPANY SOUL, or instructions — NEVER invent fake statistics (such as "40% more") or alter numbers.
 
 {_FORMATTING_RULES}
 

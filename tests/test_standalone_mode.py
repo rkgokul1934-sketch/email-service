@@ -308,6 +308,13 @@ class TestStandaloneMode(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_post_process_body_preserves_custom_company_signoff(self):
+        from app.core.ai_provider import _post_process_body
+        body = "Hi there,\n\nThoughtful insight.\n\nBest,\nAnnular Technologies"
+        out = _post_process_body(body, lead_first_name="there", sender_first_name="gokul", sender_company="")
+        self.assertEqual(out.count("Best,"), 1)
+        self.assertNotIn("gokul", out)
+
     def test_documents_upload_and_templates_preview_work_locally(self):
         import io
         from app.models.email_template import EmailTemplate

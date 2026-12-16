@@ -511,6 +511,7 @@ async def _generate_preview_result(
     tone: str,
     template_subject: str = "",
     template_body: str = "",
+    body_instruction: str = "",
 ):
     """
     Core preview logic — shared by both sync and async strategies.
@@ -570,6 +571,7 @@ async def _generate_preview_result(
         email_type=email_type or "cold_outreach",
         tone=tone or "professional",
         custom_prompt="",
+        body_instruction=body_instruction or "",
         pipeline_stage="",
         sender_name=sender_name,
         template_subject=rendered_subject,
@@ -598,6 +600,7 @@ async def _run_preview_job(
     tone: str,
     template_subject: str = "",
     template_body: str = "",
+    body_instruction: str = "",
 ):
     """Async strategy: runs preview in background, writes result to Redis."""
     import logging
@@ -617,6 +620,7 @@ async def _run_preview_job(
             tone=tone,
             template_subject=template_subject,
             template_body=template_body,
+            body_instruction=body_instruction,
         )
         await r.setex(f"gtmr:preview_job:{job_id}", 300, json.dumps({"status": "completed", "result": result}))
     except Exception as e:
@@ -646,6 +650,7 @@ async def generate_preview_email(
     """
     try:
         t = await _get_template(db, template_id, user.client_id)
+        tpl_body_instr = (t.document_config or {}).get("body_instruction", "") or ""
 
         if PREVIEW_STRATEGY == "sync":
             # ── Synchronous strategy: run inline, return result directly ──
@@ -657,6 +662,7 @@ async def generate_preview_email(
                 tone=t.tone,
                 template_subject=t.subject or "",
                 template_body=t.body or "",
+                body_instruction=tpl_body_instr,
             )
             return {"strategy": "sync", "status": "completed", "result": result}
         else:
@@ -675,6 +681,7 @@ async def generate_preview_email(
                 tone=t.tone,
                 template_subject=t.subject or "",
                 template_body=t.body or "",
+                body_instruction=tpl_body_instr,
             )
             return {"strategy": "async", "job_id": job_id, "status": "processing"}
     except HTTPException:
