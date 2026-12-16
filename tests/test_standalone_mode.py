@@ -372,6 +372,33 @@ class TestStandaloneMode(unittest.TestCase):
             self.assertEqual(pv.json()["rendered_subject"], "Idea for Acme IO")
             self.assertIn("FinTech", pv.json()["rendered_body"])
 
+            # 3. Template create/update persists document_config + body_instruction
+            doc_id = str(uuid.uuid4())
+            created_tpl = self.client.post(
+                "/api/v1/email-service/api/templates/",
+                headers=self.headers,
+                json={
+                    "name": "Deck Outreach",
+                    "description": "Includes deck",
+                    "email_type": "cold_outreach",
+                    "tone": "consultative",
+                    "subject": "{[ai: question for {{company_name}}]}",
+                    "body": "{{greeting}}\n\n{[ai: pitch for {{company_name}}]}",
+                    "body_instruction": "Full detailed explanation",
+                    "document_config": {
+                        "always_attach": [doc_id],
+                        "ai_select_enabled": True,
+                        "ai_pool": [doc_id],
+                        "ai_max_attachments": 2,
+                    },
+                },
+            )
+            self.assertEqual(created_tpl.status_code, 200, created_tpl.text)
+            cfg = created_tpl.json()["document_config"]
+            self.assertEqual(cfg["body_instruction"], "Full detailed explanation")
+            self.assertEqual(cfg["always_attach"], [doc_id])
+            self.assertTrue(cfg["ai_select_enabled"])
+
     def test_sqlite_queue_fallbacks_and_local_tracking_base_url(self):
         from datetime import timedelta
         from app.core.local_redis import LocalMemoryRedis

@@ -6,7 +6,7 @@ import re
 import asyncio
 import uuid
 from datetime import datetime
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
@@ -41,6 +41,7 @@ class TemplateCreateRequest(BaseModel):
     tone: str = "professional"
     project_id: Optional[str] = None   # None = org-wide template
     body_instruction: Optional[str] = ""  # Global instruction applied to all AI blocks in this template
+    document_config: Optional[Dict[str, Any]] = None
 
 
 class TemplateUpdateRequest(BaseModel):
@@ -52,6 +53,7 @@ class TemplateUpdateRequest(BaseModel):
     tone: Optional[str] = None
     is_active: Optional[bool] = None
     body_instruction: Optional[str] = None  # Global instruction applied to all AI blocks
+    document_config: Optional[Dict[str, Any]] = None
 
 
 class TemplateResponse(BaseModel):
@@ -65,6 +67,7 @@ class TemplateResponse(BaseModel):
     body: str
     tone: str
     variables: List[str]
+    document_config: Optional[Dict[str, Any]] = {}
     is_active: bool
     is_preset: bool
     created_by: Optional[UUID]
@@ -245,8 +248,12 @@ async def create_template(
 ):
     """Create a new email template (org-wide if no project_id, campaign-specific if project_id given)."""
     variables = _extract_variables(req.subject, req.body)
-    # Store body_instruction in document_config (no migration needed — JSONB field)
-    doc_cfg = {"body_instruction": req.body_instruction or ""}
+    # Store body_instruction + attachment config in document_config (no migration needed — JSONB field)
+    doc_cfg = dict(req.document_config or {})
+    if req.body_instruction is not None:
+        doc_cfg["body_instruction"] = req.body_instruction or ""
+    else:
+        doc_cfg.setdefault("body_instruction", "")
     t = EmailTemplate(
         client_id=user.client_id,
         project_id=uuid.UUID(req.project_id) if req.project_id else None,
@@ -354,14 +361,17 @@ async def update_template(
 ):
     t = await _get_template(db, template_id, user.client_id)
     update_data = req.model_dump(exclude_unset=True)
-    # Handle body_instruction separately — stored in document_config JSONB
+    # Merge document_config and body_instruction without dropping existing keys
+    incoming_doc_cfg = update_data.pop("document_config", None)
     body_instruction = update_data.pop("body_instruction", None)
     for field, value in update_data.items():
         setattr(t, field, value)
-    if body_instruction is not None:
-        # Merge into existing document_config dict
+    if incoming_doc_cfg is not None or body_instruction is not None:
         current_cfg = dict(t.document_config or {})
-        current_cfg["body_instruction"] = body_instruction
+        if isinstance(incoming_doc_cfg, dict):
+            current_cfg.update(incoming_doc_cfg)
+        if body_instruction is not None:
+            current_cfg["body_instruction"] = body_instruction
         t.document_config = current_cfg
     # Re-extract variables if subject or body changed
     if req.subject is not None or req.body is not None:
@@ -731,6 +741,7 @@ async def copy_templates(
             body=src.body,
             tone=src.tone,
             variables=src.variables,
+            document_config=dict(src.document_config or {}),
             is_active=True,
             is_preset=False,
             created_by=user.id,
