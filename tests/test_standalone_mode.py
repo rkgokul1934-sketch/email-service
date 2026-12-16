@@ -338,6 +338,34 @@ class TestStandaloneMode(unittest.TestCase):
         ctx = _build_substitution_context({"name": "", "company_name": "Peniel Technology LLC"})
         self.assertEqual(ctx["greeting"], "Hi Peniel Technology LLC team,")
 
+        # Extract real person from contact_decision_maker while ignoring generic 'Executive Leadership'
+        self.assertEqual(
+            build_recipient_greeting({
+                "name": "",
+                "company_name": "Health Call Clinic",
+                "contact_decision_maker": "Dr. Minhaz Hussain (Director)",
+            }),
+            ("Dr. Minhaz", "Hi Dr. Minhaz,"),
+        )
+        self.assertEqual(
+            build_recipient_greeting({
+                "name": "",
+                "company_name": "Peniel Technology LLC",
+                "contact_decision_maker": "Executive Leadership",
+            }),
+            ("there", "Hi Peniel Technology LLC team,"),
+        )
+
+        from app.api.leads import _rows_to_lead_items
+        items, bad = _rows_to_lead_items([
+            ["email", "company_name", "contact_decision_maker"],
+            ["a@clinic.ae", "Health Call Clinic", "Dr. Minhaz Hussain (Director)"],
+            ["b@peniel.ae", "Peniel Technology LLC", "Executive Leadership"],
+        ])
+        self.assertEqual(bad, 0)
+        self.assertEqual(items[0].name, "Dr. Minhaz Hussain")
+        self.assertEqual(items[1].name, "")
+
     def test_documents_upload_and_templates_preview_work_locally(self):
         import io
         from app.models.email_template import EmailTemplate

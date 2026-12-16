@@ -325,6 +325,11 @@ def _rows_to_lead_items(rows: List[List[str]]) -> tuple[List[LeadCreateRequest],
                 fn = record.get("first_name", "")
                 ln = record.get("last_name", "")
                 name_val = f"{fn} {ln}".strip()
+            if not name_val:
+                from app.core.ai_provider import extract_person_name
+                name_val = extract_person_name(
+                    record.get("contact_decision_maker") or record.get("decision_maker") or ""
+                )
             company_val = next((record[k] for k in norm_first if k in _COMPANY_KEYS and record.get(k)), "")
             country_val = next((record[k] for k in norm_first if k in _COUNTRY_KEYS and record.get(k)), "")
             tz_val = next((record[k] for k in norm_first if k in _TZ_KEYS and record.get(k)), "")

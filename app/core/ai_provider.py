@@ -185,18 +185,38 @@ def _post_process_body(
 _ARTICLES = {'the', 'a', 'an', 'our', 'my', 'your', 'their', 'this', 'that'}
 
 
+_GENERIC_CONTACT_LABELS = {
+    "there", "unknown", "none", "n/a", "na", "team", "staff", "admin",
+    "support", "info", "sales", "marketing", "hr", "management",
+    "leadership", "executive leadership", "senior leadership",
+    "owner", "founder", "director", "manager", "ceo", "cto", "cfo", "coo",
+}
+_HONORIFIC_PREFIXES = {"dr", "mr", "mrs", "ms", "miss", "prof"}
+
+
+def extract_person_name(raw_value: Any) -> str:
+    """Clean a candidate person name (strips '(Role)' suffixes, ignores generic titles)."""
+    text = re.sub(r"\s*\([^)]*\)\s*$", "", str(raw_value or "")).strip()
+    if not text or "@" in text:
+        return ""
+    if text.lower() in _GENERIC_CONTACT_LABELS:
+        return ""
+    return text
+
+
 def build_recipient_greeting(lead_data: Optional[Dict[str, Any]]) -> tuple[str, str]:
     """Return (lead_first, greeting) preferring person first name, then company team, else 'there'."""
     data = lead_data or {}
-    raw_name = (
-        data.get("name")
-        or data.get("contact_name")
-        or data.get("first_name")
-        or data.get("contact_person")
-        or ""
-    ).strip()
-    if raw_name and raw_name.lower() != "there":
-        first = raw_name.split()[0]
+    raw_name = ""
+    for key in ("name", "contact_name", "first_name", "contact_person", "contact_decision_maker", "decision_maker"):
+        candidate = extract_person_name(data.get(key))
+        if candidate:
+            raw_name = candidate
+            break
+
+    if raw_name:
+        tokens = raw_name.split()
+        first = f"{tokens[0]} {tokens[1]}" if len(tokens) > 1 and tokens[0].rstrip(".").lower() in _HONORIFIC_PREFIXES else tokens[0]
         return first, f"Hi {first},"
 
     raw_company = (
