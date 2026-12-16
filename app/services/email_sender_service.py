@@ -98,6 +98,7 @@ class EmailSenderService:
         "au": "Australia/Sydney", "australia": "Australia/Sydney",
         "sg": "Asia/Singapore", "singapore": "Asia/Singapore",
         "ae": "Asia/Dubai", "uae": "Asia/Dubai",
+        "united arab emirates": "Asia/Dubai", "dubai": "Asia/Dubai", "abu dhabi": "Asia/Dubai", "sharjah": "Asia/Dubai",
         "jp": "Asia/Tokyo", "japan": "Asia/Tokyo",
     }
 
@@ -129,25 +130,44 @@ class EmailSenderService:
         if not sw.get("enabled"):
             return True  # Window not configured / disabled = always OK
 
-        # Pull window entry
+        # Pull window entry (with minute-level precision)
+        def _parse_hhmm(val, default_h: int) -> int:
+            raw = str(val or "").strip()
+            if ":" in raw:
+                parts = raw.split(":", 1)
+                try:
+                    h, m = int(parts[0]), int(parts[1])
+                    if 0 <= h <= 23 and 0 <= m <= 59:
+                        return h * 60 + m
+                except Exception:
+                    pass
+            try:
+                h = int(raw)
+                if 0 <= h <= 23:
+                    return h * 60
+            except Exception:
+                pass
+            return default_h * 60
+
         windows_list = sw.get("windows")
         if windows_list and isinstance(windows_list, list) and len(windows_list) > 0:
             # UI format: first window entry
             win = windows_list[0]
             days = win.get("days", ["mon", "tue", "wed", "thu", "fri"])
-            # Parse "HH:MM" strings into hour integers
-            start_str = win.get("start", "09:00")
-            end_str = win.get("end", "18:00")
-            try:
-                start_hour = int(start_str.split(":")[0])
-                end_hour = int(end_str.split(":")[0])
-            except Exception:
-                start_hour, end_hour = 9, 18
+            start_min = _parse_hhmm(win.get("start", "09:00"), 9)
+            end_min = _parse_hhmm(win.get("end", "18:00"), 18)
         else:
             # Legacy / default flat format
             days = sw.get("days", ["mon", "tue", "wed", "thu", "fri"])
-            start_hour = sw.get("start_hour", 9)
-            end_hour = sw.get("end_hour", 18)
+            try:
+                sh = int(sw.get("start_hour", 9))
+                sm = int(sw.get("start_minute", 0))
+                eh = int(sw.get("end_hour", 18))
+                em = int(sw.get("end_minute", 0))
+                start_min = sh * 60 + sm
+                end_min = eh * 60 + em
+            except Exception:
+                start_min, end_min = 9 * 60, 18 * 60
 
         # Timezone
         tz_name = tz_override or sw.get("timezone", "Asia/Kolkata")
@@ -166,10 +186,17 @@ class EmailSenderService:
         if today_str in excluded:
             return False
 
-        # Day and hour checks
+        # Day and minute-precision time checks
         if day_name not in days:
             return False
-        if not (start_hour <= now.hour < end_hour):
+        now_min = now.hour * 60 + now.minute
+        if start_min < end_min:
+            if not (start_min <= now_min < end_min):
+                return False
+        elif start_min > end_min:
+            if not (now_min >= start_min or now_min < end_min):
+                return False
+        else:
             return False
 
         return True

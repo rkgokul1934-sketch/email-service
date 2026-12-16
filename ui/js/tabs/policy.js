@@ -1,5 +1,94 @@
 import { apiFetch, state, qs, toast, esc, fmtDate, statusBadge } from "../api.js";
 
+const COMMON_TIMEZONES = [
+  "Asia/Dubai",
+  "Asia/Kolkata",
+  "Asia/Riyadh",
+  "Asia/Qatar",
+  "Asia/Muscat",
+  "Asia/Kuwait",
+  "Asia/Bahrain",
+  "Asia/Singapore",
+  "Asia/Tokyo",
+  "Europe/London",
+  "Europe/Berlin",
+  "Europe/Paris",
+  "America/New_York",
+  "America/Chicago",
+  "America/Denver",
+  "America/Los_Angeles",
+  "Australia/Sydney",
+  "UTC",
+];
+
+function getAllTimezones() {
+  try {
+    if (typeof Intl !== "undefined" && typeof Intl.supportedValuesOf === "function") {
+      const all = Intl.supportedValuesOf("timeZone");
+      if (Array.isArray(all) && all.length) return Array.from(new Set([...all, "UTC"]));
+    }
+  } catch (_) {}
+  return COMMON_TIMEZONES;
+}
+
+function getTzOffsetLabel(tz) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      timeZoneName: "shortOffset",
+    }).formatToParts(new Date());
+    const offset = parts.find((p) => p.type === "timeZoneName")?.value || "";
+    return offset ? `${tz} (${offset})` : tz;
+  } catch (_) {
+    return tz;
+  }
+}
+
+function formatHHMM(val, fallbackHour) {
+  const s = String(val || "").trim();
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const hh = Math.min(23, Math.max(0, Number(m[1])));
+    const mm = Math.min(59, Math.max(0, Number(m[2])));
+    return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  }
+  const h = Number.isFinite(Number(fallbackHour)) ? Math.min(23, Math.max(0, Number(fallbackHour))) : 9;
+  return `${String(h).padStart(2, "0")}:00`;
+}
+
+function getTzOffsetMinutes(tz, refDate = new Date()) {
+  try {
+    const dtf = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    const parts = Object.fromEntries(dtf.formatToParts(refDate).map((p) => [p.type, p.value]));
+    const hr = Number(parts.hour === "24" ? 0 : parts.hour);
+    const asUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), hr, Number(parts.minute));
+    const refUtc = Date.UTC(
+      refDate.getUTCFullYear(),
+      refDate.getUTCMonth(),
+      refDate.getUTCDate(),
+      refDate.getUTCHours(),
+      refDate.getUTCMinutes()
+    );
+    return Math.round((asUtc - refUtc) / 60000);
+  } catch (_) {
+    return null;
+  }
+}
+
+function shiftHHMM(hhmm, deltaMins) {
+  const [h, m] = hhmm.split(":").map(Number);
+  const total = (((h * 60 + m + deltaMins) % 1440) + 1440) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
 export async function renderPolicy(container) {
   container.innerHTML = `
     <div class="page-header">
@@ -130,9 +219,13 @@ export async function renderPolicy(container) {
       <h4 class="policy-section-title">Sending Window &amp; Rate Limits</h4>
       <div class="form-grid">
         <label class="checkbox-row"><input id="pw-en" type="checkbox" /> Enforce Sending Window</label>
-        <div class="form-group"><label>Default Timezone</label><input id="pw-tz" type="text" placeholder="Asia/Kolkata" /></div>
-        <div class="form-group"><label>Start Hour (0–23)</label><input id="pw-start" type="number" min="0" max="23" value="9" /></div>
-        <div class="form-group"><label>End Hour (0–23)</label><input id="pw-end" type="number" min="0" max="23" value="18" /></div>
+        <div class="form-group">
+          <label>Timezone</label>
+          <select id="pw-tz"></select>
+        </div>
+        <div class="form-group"><label>Start Time</label><input id="pw-start" type="time" value="09:00" step="60" /></div>
+        <div class="form-group"><label>End Time</label><input id="pw-end" type="time" value="18:00" step="60" /></div>
+        <div id="pw-tz-preview" class="stat-sub" style="grid-column:1 / -1"></div>
         <div class="form-group" style="grid-column:1 / -1">
           <label>Allowed Sending Days</label>
           <div class="actions-row" id="pw-days-wrap">
@@ -195,6 +288,64 @@ export async function renderPolicy(container) {
     </div>
   `;
 
+  const allTimezones = getAllTimezones();
+  const tzSel = document.getElementById("pw-tz");
+  const commonSet = new Set(COMMON_TIMEZONES);
+  const otherZones = allTimezones.filter((z) => !commonSet.has(z));
+  tzSel.innerHTML =
+    `<optgroup label="Common Timezones">${Array.from(commonSet)
+      .map((z) => `<option value="${esc(z)}">${esc(getTzOffsetLabel(z))}</option>`)
+      .join("")}</optgroup>` +
+    `<optgroup label="All Timezones (IANA)">${otherZones
+      .map((z) => `<option value="${esc(z)}">${esc(getTzOffsetLabel(z))}</option>`)
+      .join("")}</optgroup>`;
+
+  function setTimezoneValue(rawTz) {
+    const target = String(rawTz || "Asia/Kolkata").trim();
+    const match = Array.from(tzSel.options).find((o) => o.value.toLowerCase() === target.toLowerCase());
+    if (match) {
+      tzSel.value = match.value;
+    } else if (target) {
+      const opt = document.createElement("option");
+      opt.value = target;
+      opt.textContent = target;
+      tzSel.appendChild(opt);
+      tzSel.value = target;
+    }
+  }
+
+  function updateWindowPreview() {
+    const el = document.getElementById("pw-tz-preview");
+    if (!el) return;
+    const tz = tzSel.value || "Asia/Kolkata";
+    const startStr = formatHHMM(document.getElementById("pw-start").value, 9);
+    const endStr = formatHHMM(document.getElementById("pw-end").value, 18);
+    try {
+      const nowInTz = new Intl.DateTimeFormat("en-GB", {
+        timeZone: tz,
+        weekday: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).format(new Date());
+      const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
+      const selOff = getTzOffsetMinutes(tz);
+      const locOff = getTzOffsetMinutes(localTz);
+      let convText = "";
+      if (selOff !== null && locOff !== null && localTz !== tz) {
+        const diff = locOff - selOff;
+        convText = ` · Equivalent in your local timezone (${localTz}): ${shiftHHMM(startStr, diff)} – ${shiftHHMM(endStr, diff)}`;
+      }
+      el.textContent = `Current time in ${tz}: ${nowInTz} · Active window: ${startStr} – ${endStr}${convText}`;
+    } catch (_) {
+      el.textContent = `Active window: ${startStr} – ${endStr} (${tz})`;
+    }
+  }
+
+  tzSel.addEventListener("change", updateWindowPreview);
+  document.getElementById("pw-start").addEventListener("input", updateWindowPreview);
+  document.getElementById("pw-end").addEventListener("input", updateWindowPreview);
+
   let currentPolicy = {};
 
   function populatePolicyForm(policy) {
@@ -242,11 +393,13 @@ export async function renderPolicy(container) {
       cb.checked = excl.has(cb.dataset.exclType);
     });
 
+    const win0 = Array.isArray(sws.windows) && sws.windows.length ? sws.windows[0] : {};
     document.getElementById("pw-en").checked = Boolean(sw.enabled || sws.enabled);
-    document.getElementById("pw-tz").value = sw.timezone || sws.timezone || "Asia/Kolkata";
-    document.getElementById("pw-start").value = sw.start_hour ?? 9;
-    document.getElementById("pw-end").value = sw.end_hour ?? 18;
-    const activeDays = new Set(sw.days || sws.windows?.[0]?.days || ["mon", "tue", "wed", "thu", "fri"]);
+    setTimezoneValue(sws.timezone || sw.timezone || "Asia/Kolkata");
+    document.getElementById("pw-start").value = formatHHMM(win0.start, sw.start_hour ?? 9);
+    document.getElementById("pw-end").value = formatHHMM(win0.end, sw.end_hour ?? 18);
+    updateWindowPreview();
+    const activeDays = new Set(win0.days || sw.days || ["mon", "tue", "wed", "thu", "fri"]);
     document.querySelectorAll("input[data-win-day]").forEach((cb) => {
       cb.checked = activeDays.has(cb.dataset.winDay);
     });
@@ -281,8 +434,10 @@ export async function renderPolicy(container) {
     const winDays = Array.from(document.querySelectorAll("input[data-win-day]:checked")).map((c) => c.dataset.winDay);
     const exclTypes = Array.from(document.querySelectorAll("input[data-excl-type]:checked")).map((c) => c.dataset.exclType);
     const exclDates = document.getElementById("pw-excl-dates").value.split(",").map((s) => s.trim()).filter(Boolean);
-    const startH = Number(document.getElementById("pw-start").value) || 0;
-    const endH = Number(document.getElementById("pw-end").value) || 18;
+    const startStr = formatHHMM(document.getElementById("pw-start").value, 9);
+    const endStr = formatHHMM(document.getElementById("pw-end").value, 18);
+    const [startH, startM] = startStr.split(":").map(Number);
+    const [endH, endM] = endStr.split(":").map(Number);
     const tz = document.getElementById("pw-tz").value.trim() || "Asia/Kolkata";
     const winEn = document.getElementById("pw-en").checked;
     const rotStrat = document.getElementById("prot-strat").value;
@@ -343,7 +498,9 @@ export async function renderPolicy(container) {
       enabled: winEn,
       timezone: tz,
       start_hour: startH,
+      start_minute: startM,
       end_hour: endH,
+      end_minute: endM,
       days: winDays,
     };
     base.sending_windows = {
@@ -351,7 +508,7 @@ export async function renderPolicy(container) {
       enabled: winEn,
       timezone: tz,
       excluded_dates: exclDates,
-      windows: [{ days: winDays, start: `${String(startH).padStart(2, "0")}:00`, end: `${String(endH).padStart(2, "0")}:00` }],
+      windows: [{ days: winDays, start: startStr, end: endStr }],
     };
     base.rate_limits = {
       ...(base.rate_limits || {}),

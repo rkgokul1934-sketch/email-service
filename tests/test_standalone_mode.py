@@ -631,6 +631,51 @@ class TestStandaloneMode(unittest.TestCase):
         self.assertEqual(emails["priya@xlstest.io"]["custom_fields"].get("industry"), "Fintech")
         self.assertIn("raj@csvtest.io", emails)
 
+    def test_sending_window_hhmm_and_uae_timezone(self):
+        from datetime import datetime
+        import pytz
+        from app.services.email_sender_service import EmailSenderService
+
+        self.assertEqual(
+            EmailSenderService._resolve_recipient_timezone(
+                {"country": "United Arab Emirates"}, fallback_tz="Asia/Kolkata"
+            ),
+            "Asia/Dubai",
+        )
+        self.assertEqual(
+            EmailSenderService._resolve_recipient_timezone(
+                {"country": "Dubai"}, fallback_tz="Asia/Kolkata"
+            ),
+            "Asia/Dubai",
+        )
+
+        policy = {
+            "sending_windows": {
+                "enabled": True,
+                "timezone": "Asia/Dubai",
+                "excluded_dates": [],
+                "windows": [{"days": ["wed"], "start": "10:30", "end": "16:30"}],
+            }
+        }
+        dubai = pytz.timezone("Asia/Dubai")
+
+        class _FakeDateTime(datetime):
+            fake_now = None
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fake_now.astimezone(tz) if tz else cls.fake_now
+
+        with patch("app.services.email_sender_service.datetime", _FakeDateTime):
+            _FakeDateTime.fake_now = dubai.localize(datetime(2026, 12, 16, 10, 29))  # Wed 10:29 Dubai
+            self.assertFalse(EmailSenderService._is_within_sending_window(policy))
+            _FakeDateTime.fake_now = dubai.localize(datetime(2026, 12, 16, 10, 30))  # Wed 10:30 Dubai
+            self.assertTrue(EmailSenderService._is_within_sending_window(policy))
+            _FakeDateTime.fake_now = dubai.localize(datetime(2026, 12, 16, 16, 29))  # Wed 16:29 Dubai
+            self.assertTrue(EmailSenderService._is_within_sending_window(policy))
+            _FakeDateTime.fake_now = dubai.localize(datetime(2026, 12, 16, 16, 30))  # Wed 16:30 Dubai
+            self.assertFalse(EmailSenderService._is_within_sending_window(policy))
+
 
 if __name__ == "__main__":
     unittest.main()
