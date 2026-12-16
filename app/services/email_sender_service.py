@@ -660,8 +660,8 @@ class EmailSenderService:
         full_html = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-             max-width: 600px; margin: 0 auto; padding: 20px; color: #1a1a1a;
-             font-size: 15px; line-height: 1.6;">
+             max-width: 640px; margin: 0; padding: 0; color: #1a1a1a;
+             font-size: 14px; line-height: 1.55;">
 <p>{html_paragraphs}</p>
 </body></html>"""
         return EmailSenderService._clean_html_wire(full_html)

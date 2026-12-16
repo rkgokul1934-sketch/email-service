@@ -14,7 +14,7 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 # ── AI block token helpers ────────────────────────────────────
-_AI_BLOCK_RE = re.compile(r'\{\[ai:\s*([^\]]+)\]\}')
+_AI_BLOCK_RE = re.compile(r'\{\[ai:\s*(.*?)\]\}', re.DOTALL)
 _VAR_SUBST_RE = re.compile(r'\{\{([a-z_][a-z0-9_]*)\}\}')
 
 

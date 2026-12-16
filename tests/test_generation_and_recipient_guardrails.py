@@ -39,6 +39,20 @@ class TestGenerationAndRecipientGuardrails(unittest.TestCase):
         self.assertFalse(res_ph["passed"])
         self.assertTrue(any("placeholder" in r.lower() for r in res_ph["blocking_reasons"]))
 
+        # Nested [brackets] inside {[ai: ...]} must both parse as an AI block and flag if unresolved
+        from app.core.ai_provider import _parse_ai_blocks
+        raw_nested = "{[ai: help Acme with [custom SaaS] without metrics]}"
+        parsed = _parse_ai_blocks(raw_nested)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["original"], raw_nested)
+
+        res_nested_ai = SpamCheckerService.analyze_email(
+            subject="Thought for Acme",
+            body=f"Hi there,\n\n{raw_nested}\n\nBest,\nAlex",
+        )
+        self.assertFalse(res_nested_ai["passed"])
+        self.assertTrue(any("placeholder" in r.lower() for r in res_nested_ai["blocking_reasons"]))
+
     def test_validate_email_content_blocks_placeholders_allows_markdown_links(self):
         ok_valid, reason_ok = EmailService.validate_email_content(
             "Workflow note for Acme",

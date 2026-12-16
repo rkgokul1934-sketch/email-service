@@ -59,8 +59,8 @@ _ALL_CAPS_WORD_RE = re.compile(r"\b[A-Z]{4,}\b")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _MD_LINK_STRIP_RE = re.compile(r"\[[^\]]+\]\(https?://[^\)]+\)")
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(
-    r"(\{\{[^}]+\}\}|\{\[ai:[^\]]+\]\}|\[(?:your|first|last|full|company|lead|sender|insert)[^\]]*\])",
-    re.IGNORECASE,
+    r"(\{\{[^}]+\}\}|\{\[ai:.*?\]\}|\[(?:your|first|last|full|company|lead|sender|insert|write)[^\]]*\])",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
