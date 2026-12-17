@@ -224,7 +224,7 @@ export async function renderSenders(container) {
         <div class="form-group"><label>IMAP Host</label><input id="im-host" value="${esc(sender.imap_host || "")}" /></div>
         <div class="form-group"><label>IMAP Port</label><input id="im-port" type="number" value="${sender.imap_port || 993}" /></div>
         <div class="form-group"><label>IMAP Username</label><input id="im-user" value="${esc(sender.smtp_username || "")}" /></div>
-        <div class="form-group"><label>IMAP Password (leave blank to keep)</label><input id="im-pass" type="password" /></div>
+        <div class="form-group"><label>IMAP Password (leave blank to keep)</label><input id="im-pass" type="text" autocomplete="off" style="-webkit-text-security: disc;" placeholder="Leave blank to keep saved" /></div>
       </div>
       <label class="checkbox-row" style="margin-bottom:12px"><input id="im-en" type="checkbox" ${sender.imap_enabled ? "checked" : ""} /> IMAP Enabled</label>
       <div class="actions-row">

@@ -870,7 +870,10 @@ async def imap_scan_test(
     """Test trigger: manually execute IMAP scan, spam rescue, and auto-reply for this sender."""
     sender = await _get_sender(db, sender_id, user.client_id)
     from app.services.warmup_service import WarmupService
-    rescued, opened, replied = await WarmupService._scan_sender_inbox(db, sender)
+    try:
+        rescued, opened, replied = await WarmupService._scan_sender_inbox(db, sender)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"IMAP scan failed for {sender.email}: {e}")
     await db.commit()
     return {
         "status": "completed",
