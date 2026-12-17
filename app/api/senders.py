@@ -758,6 +758,7 @@ async def get_warmup_logs(
     db: AsyncSession = Depends(get_db),
 ):
     """Return historical daily progression logs for charts and reports."""
+    from app.models.warm_up_log import WarmUpLog
     sender = await _get_sender(db, sender_id, user.client_id)
     result = await db.execute(
         select(WarmUpLog)
