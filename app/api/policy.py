@@ -9,8 +9,9 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
+from app.database import AsyncSessionFactory, get_db
 from app.core.auth import get_current_user, ServiceUser
+from app.models.email_policy import EmailPolicy, ORG_SCOPE_KEY
 from app.models.email_suppression import EmailSuppression
 from app.models.domain_health import DomainHealthSnapshot
 
@@ -195,9 +196,92 @@ def _merge_policy(base: dict, saved: dict) -> dict:
     return merged
 
 
-async def get_effective_policy(client_id: str, project_id: str = None, strict: bool = False) -> dict:
+def _scope_key(project_id: Optional[str]) -> str:
+    clean = str(project_id or "").strip()
+    return clean if clean else ORG_SCOPE_KEY
+
+
+def _parse_uuid_or_none(value: Optional[str]) -> Optional[UUID]:
+    clean = str(value or "").strip()
+    if not clean:
+        return None
+    try:
+        return UUID(clean)
+    except Exception:
+        return None
+
+
+async def _load_policy_from_db(
+    db: Optional[AsyncSession], client_id: str, project_id: Optional[str] = None
+) -> Optional[dict]:
+    cid = _parse_uuid_or_none(client_id)
+    if cid is None:
+        return None
+    skey = _scope_key(project_id)
+
+    async def _query(session: AsyncSession) -> Optional[dict]:
+        row = (await session.execute(
+            select(EmailPolicy).where(
+                EmailPolicy.client_id == cid,
+                EmailPolicy.scope_key == skey,
+            ).limit(1)
+        )).scalar_one_or_none()
+        return dict(row.policy) if row and isinstance(row.policy, dict) else None
+
+    try:
+        if db is not None:
+            return await _query(db)
+        async with AsyncSessionFactory() as session:
+            return await _query(session)
+    except Exception:
+        return None
+
+
+async def _persist_policy_to_db(
+    db: Optional[AsyncSession], client_id: str, project_id: Optional[str], policy: dict
+) -> None:
+    cid = _parse_uuid_or_none(client_id)
+    if cid is None:
+        return
+    skey = _scope_key(project_id)
+    pid = _parse_uuid_or_none(project_id)
+
+    async def _upsert(session: AsyncSession) -> None:
+        existing = (await session.execute(
+            select(EmailPolicy).where(
+                EmailPolicy.client_id == cid,
+                EmailPolicy.scope_key == skey,
+            ).limit(1)
+        )).scalar_one_or_none()
+        if existing:
+            existing.policy = dict(policy)
+            if pid is not None:
+                existing.project_id = pid
+        else:
+            session.add(EmailPolicy(
+                client_id=cid,
+                project_id=pid,
+                scope_key=skey,
+                policy=dict(policy),
+            ))
+        await session.flush()
+
+    if db is not None:
+        await _upsert(db)
+        return
+    async with AsyncSessionFactory() as session:
+        await _upsert(session)
+        await session.commit()
+
+
+async def get_effective_policy(
+    client_id: str,
+    project_id: str = None,
+    strict: bool = False,
+    db: Optional[AsyncSession] = None,
+) -> dict:
     """
-    3-level fallback chain:
+    3-level fallback chain (Redis cache backed by durable PostgreSQL storage):
       1. Campaign-specific policy  (gtmr:email_policy:{client_id}:{project_id})
       2. Org-wide policy           (gtmr:email_policy:{client_id})   <- backward compat
       3. Built-in DEFAULT_POLICY
@@ -206,15 +290,25 @@ async def get_effective_policy(client_id: str, project_id: str = None, strict: b
     try:
         # 1. Campaign-specific
         if project_id:
-            data = await r.get(POLICY_KEY_CAMPAIGN.format(client_id=client_id, project_id=project_id))
+            camp_key = POLICY_KEY_CAMPAIGN.format(client_id=client_id, project_id=project_id)
+            data = await r.get(camp_key)
             if data:
                 return _merge_policy(DEFAULT_POLICY, json.loads(data))
+            db_camp = await _load_policy_from_db(db, client_id, project_id)
+            if db_camp:
+                await r.set(camp_key, json.dumps(db_camp))
+                return _merge_policy(DEFAULT_POLICY, db_camp)
 
         # 2. Org-wide (existing data — backward compat)
         if not strict:
-            data = await r.get(POLICY_KEY_ORG.format(client_id=client_id))
+            org_key = POLICY_KEY_ORG.format(client_id=client_id)
+            data = await r.get(org_key)
             if data:
                 return _merge_policy(DEFAULT_POLICY, json.loads(data))
+            db_org = await _load_policy_from_db(db, client_id, None)
+            if db_org:
+                await r.set(org_key, json.dumps(db_org))
+                return _merge_policy(DEFAULT_POLICY, db_org)
 
         # 3. Built-in defaults
         return dict(DEFAULT_POLICY)
@@ -227,10 +321,11 @@ async def get_policy(
     request: Request,
     project_id: Optional[str] = None,
     user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Get the effective policy for a campaign (with fallback to org -> default)."""
     strict_header = request.headers.get("x-strict-mode") == "true"
-    return await get_effective_policy(str(user.client_id), project_id, strict=strict_header)
+    return await get_effective_policy(str(user.client_id), project_id, strict=strict_header, db=db)
 
 
 @router.put("/")
@@ -238,13 +333,16 @@ async def save_policy(
     policy: dict,
     project_id: Optional[str] = None,
     user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Save policy. If project_id is provided, saves at campaign level; otherwise org level."""
+    """Save policy durably to database and Redis cache."""
+    cid_str = str(user.client_id)
+    await _persist_policy_to_db(db, cid_str, project_id, policy)
     r = await _get_redis()
     if project_id:
-        key = POLICY_KEY_CAMPAIGN.format(client_id=str(user.client_id), project_id=project_id)
+        key = POLICY_KEY_CAMPAIGN.format(client_id=cid_str, project_id=project_id)
     else:
-        key = POLICY_KEY_ORG.format(client_id=str(user.client_id))
+        key = POLICY_KEY_ORG.format(client_id=cid_str)
     await r.set(key, json.dumps(policy))
     await r.close()
     return policy
@@ -271,6 +369,7 @@ class ApplyPresetRequest(BaseModel):
 async def apply_preset(
     req: ApplyPresetRequest,
     user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Apply a preset policy to a campaign, with optional field overrides."""
     preset = PRESET_POLICIES.get(req.preset_id)
@@ -282,8 +381,10 @@ async def apply_preset(
     if req.overrides:
         policy = _merge_policy(policy, req.overrides)
 
+    cid_str = str(user.client_id)
+    await _persist_policy_to_db(db, cid_str, req.project_id, policy)
     r = await _get_redis()
-    key = POLICY_KEY_CAMPAIGN.format(client_id=str(user.client_id), project_id=req.project_id)
+    key = POLICY_KEY_CAMPAIGN.format(client_id=cid_str, project_id=req.project_id)
     await r.set(key, json.dumps(policy))
     await r.close()
 
@@ -302,15 +403,17 @@ class CopyCampaignPolicyRequest(BaseModel):
 async def copy_campaign_policy(
     req: CopyCampaignPolicyRequest,
     user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Copy policy config from one campaign to another.
     Never touches lead data, email drafts, or tracking events — config only.
     """
     client_id = str(user.client_id)
-    source_policy = await get_effective_policy(client_id, req.source_project_id)
+    source_policy = await get_effective_policy(client_id, req.source_project_id, db=db)
     if not req.copy_sender_assignment:
         source_policy["assigned_sender_ids"] = []
+    await _persist_policy_to_db(db, client_id, req.target_project_id, source_policy)
     r = await _get_redis()
     key = POLICY_KEY_CAMPAIGN.format(client_id=client_id, project_id=req.target_project_id)
     await r.set(key, json.dumps(source_policy))

@@ -790,6 +790,34 @@ class TestStandaloneMode(unittest.TestCase):
         self.assertEqual(len(emails), 1)
         self.assertEqual(emails[0]["send_error"], "smtp; 550 Sender verify failed")
 
+    def test_policy_persists_in_db_across_redis_reset(self):
+        from app.core.local_redis import _MEM_SINGLETON
+
+        payload = {
+            "auto_approve": {"enabled": False, "mode": "ai_review", "min_confidence_score": 80},
+            "sending_windows": {
+                "enabled": True,
+                "timezone": "Asia/Dubai",
+                "excluded_dates": [],
+                "windows": [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "10:30", "end": "16:30"}],
+            },
+            "deliverability_guardrails": {"require_dns_verification": True, "use_recipient_timezone": False},
+        }
+        put_res = self.client.put("/api/v1/email-service/api/policy/", headers=self.headers, json=payload)
+        self.assertEqual(put_res.status_code, 200, put_res.text)
+
+        # Simulate backend restart / in-memory Redis clear
+        _MEM_SINGLETON._kv.clear()
+
+        get_res = self.client.get("/api/v1/email-service/api/policy/", headers=self.headers)
+        self.assertEqual(get_res.status_code, 200, get_res.text)
+        data = get_res.json()
+        self.assertTrue(data["sending_windows"]["enabled"])
+        self.assertEqual(data["sending_windows"]["timezone"], "Asia/Dubai")
+        self.assertEqual(data["sending_windows"]["windows"][0]["start"], "10:30")
+        self.assertTrue(data["deliverability_guardrails"]["require_dns_verification"])
+        self.assertFalse(data["deliverability_guardrails"]["use_recipient_timezone"])
+
 
 if __name__ == "__main__":
     unittest.main()

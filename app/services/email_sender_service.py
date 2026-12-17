@@ -69,11 +69,29 @@ class EmailSenderService:
     # ─── Policy ───────────────────────────────────────
 
     @classmethod
-    async def _get_policy(cls, client_id: str) -> dict:
-        """Load client email policy from Redis."""
-        from app.api.policy import DEFAULT_POLICY
+    async def _get_policy(cls, client_id: str, project_id: Optional[str] = None) -> dict:
+        """Load client email policy from Redis cache or durable database fallback."""
+        from app.api.policy import DEFAULT_POLICY, _load_policy_from_db, POLICY_KEY_CAMPAIGN
         r = await cls.get_redis()
-        data = await r.get(POLICY_KEY.format(client_id=client_id))
+        if project_id:
+            camp_key = POLICY_KEY_CAMPAIGN.format(client_id=client_id, project_id=project_id)
+            cdata = await r.get(camp_key)
+            if cdata:
+                saved = json.loads(cdata)
+                merged = {**DEFAULT_POLICY}
+                for k, v in saved.items():
+                    merged[k] = {**merged[k], **v} if isinstance(v, dict) and isinstance(merged.get(k), dict) else v
+                return merged
+            db_camp = await _load_policy_from_db(None, client_id, project_id)
+            if db_camp:
+                await r.set(camp_key, json.dumps(db_camp))
+                merged = {**DEFAULT_POLICY}
+                for k, v in db_camp.items():
+                    merged[k] = {**merged[k], **v} if isinstance(v, dict) and isinstance(merged.get(k), dict) else v
+                return merged
+
+        org_key = POLICY_KEY.format(client_id=client_id)
+        data = await r.get(org_key)
         if data:
             saved = json.loads(data)
             merged = {**DEFAULT_POLICY}
@@ -82,6 +100,13 @@ class EmailSenderService:
                     merged[k] = {**merged[k], **v}
                 else:
                     merged[k] = v
+            return merged
+        db_org = await _load_policy_from_db(None, client_id, None)
+        if db_org:
+            await r.set(org_key, json.dumps(db_org))
+            merged = {**DEFAULT_POLICY}
+            for k, v in db_org.items():
+                merged[k] = {**merged[k], **v} if isinstance(v, dict) and isinstance(merged.get(k), dict) else v
             return merged
         return DEFAULT_POLICY
 

@@ -13,10 +13,11 @@ from app.models.billing_outbox import BillingOutbox
 from app.models.warmup_pool_message import WarmupPoolMessage
 from app.models.local_user import LocalUser
 from app.models.local_lead import LocalLead
+from app.models.email_policy import EmailPolicy
 
 __all__ = [
     "EmailDraft", "EmailTemplate", "EmailDocument", "SenderIdentity", "EmailSendJob",
     "EmailTrackingEvent", "EmailSuppression",
     "DomainHealthSnapshot", "WarmUpLog", "CampaignSender", "BillingOutbox",
-    "WarmupPoolMessage", "LocalUser", "LocalLead",
+    "WarmupPoolMessage", "LocalUser", "LocalLead", "EmailPolicy",
 ]
