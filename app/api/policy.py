@@ -339,11 +339,12 @@ async def list_suppressions(
                 EmailSuppression.project_id == None,
             )
         )
-    result = await db.execute(query.limit(500))
+    result = await db.execute(query.order_by(EmailSuppression.created_at.desc()).limit(500))
     return {"suppressions": [
         {
             "id": str(s.id), "email": s.email, "reason": s.reason,
-            "source": s.source,
+            "source": s.source or "",
+            "notes": s.notes or "",
             "project_id": str(s.project_id) if s.project_id else None,
             "scope": "campaign" if s.project_id else "org-wide",
             "created_at": s.created_at.isoformat() if s.created_at else None,

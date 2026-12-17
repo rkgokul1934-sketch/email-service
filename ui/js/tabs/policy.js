@@ -631,12 +631,16 @@ export async function renderPolicy(container) {
       const supRows = sups.suppressions || [];
       document.getElementById("sup-list").innerHTML = supRows.length
         ? `<div class="table-wrap"><table>
-            <thead><tr><th>Email</th><th>Reason</th><th>Scope</th><th>Created</th><th></th></tr></thead>
+            <thead><tr><th>Email</th><th>Reason</th><th>Details / Source</th><th>Scope</th><th>Created</th><th></th></tr></thead>
             <tbody>${supRows
               .map(
                 (s) => `<tr>
                   <td>${esc(s.email)}</td>
                   <td><span class="badge badge-red">${esc(s.reason)}</span></td>
+                  <td style="max-width:340px;white-space:normal">
+                    ${s.source ? `<div class="stat-sub"><strong>${esc(s.source)}</strong></div>` : ""}
+                    ${s.notes ? `<div class="stat-sub">${esc(s.notes)}</div>` : (!s.source ? `<span class="stat-sub">—</span>` : "")}
+                  </td>
                   <td>${esc(s.scope)}</td>
                   <td><span class="stat-sub">${fmtDate(s.created_at)}</span></td>
                   <td><button class="btn btn-xs btn-danger" data-del-sup="${s.id}">Remove</button></td>

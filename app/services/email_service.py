@@ -555,6 +555,7 @@ class EmailService:
                 "tracking_id": str(job.tracking_id or job.id) if job else None,
                 "visitor_location": vloc,
                 "send_status": job.status if job else None,
+                "send_error": (job.error_message or "") if job else "",
             })
 
         return {"emails": enriched, "total": len(enriched), "record_id": str(record_id)}
@@ -809,6 +810,7 @@ class EmailService:
                 "recipient_email": (job.recipient_email if job else None) or record_emails.get(str(d.record_id)),
                 "recipient_name": record_names.get(str(d.record_id)),
                 "send_status": job.status if job else None,
+                "send_error": (job.error_message or "") if job else "",
             })
 
         return {
@@ -959,6 +961,7 @@ class EmailService:
                 "recipient_email": (job.recipient_email if job else None) or record_emails.get(str(d.record_id)),
                 "recipient_name": record_names.get(str(d.record_id)),
                 "send_status": job.status if job else None,
+                "send_error": (job.error_message or "") if job else "",
                 "tracking_id": str(job.tracking_id or job.id) if job else None,
                 "tracking_pixel_base_url": d.ai_metadata.get("tracking_pixel_base_url") if isinstance(d.ai_metadata, dict) else None,
                 "opens": job_tracking.get("opens", 0),

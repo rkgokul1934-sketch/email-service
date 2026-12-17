@@ -735,6 +735,61 @@ class TestStandaloneMode(unittest.TestCase):
             _FakeDateTime.fake_now = ny.localize(datetime(2026, 12, 26, 3, 0))
             self.assertFalse(EmailSenderService._is_within_sending_window(policy))
 
+    def test_suppression_notes_and_email_send_error_exposed(self):
+        from app.models.email_suppression import EmailSuppression
+
+        async def _seed():
+            draft_id = uuid.uuid4()
+            rec_id = uuid.uuid4()
+            proj_id = uuid.uuid4()
+            async with self.SessionLocal() as db:
+                db.add(EmailSuppression(
+                    client_id=self.client_id,
+                    email="gokul@annulartechnologies.com",
+                    reason="bounce",
+                    source="imap_dsn",
+                    notes="smtp; 550 Sender verify failed",
+                ))
+                db.add(EmailDraft(
+                    id=draft_id,
+                    client_id=self.client_id,
+                    project_id=proj_id,
+                    record_id=rec_id,
+                    version=1,
+                    email_type="cold_outreach",
+                    subject="Hello",
+                    body="Hi there,\n\nTest\n\nBest,\nTeam",
+                    tone="professional",
+                    status="bounced",
+                ))
+                db.add(EmailSendJob(
+                    id=uuid.uuid4(),
+                    email_draft_id=draft_id,
+                    sender_id=uuid.uuid4(),
+                    record_id=rec_id,
+                    project_id=proj_id,
+                    recipient_email="gokul@annulartechnologies.com",
+                    status="bounced",
+                    error_message="smtp; 550 Sender verify failed",
+                    client_id=self.client_id,
+                ))
+                await db.commit()
+
+        asyncio.run(_seed())
+        sup_res = self.client.get("/api/v1/email-service/api/policy/suppressions", headers=self.headers)
+        self.assertEqual(sup_res.status_code, 200, sup_res.text)
+        sups = sup_res.json()["suppressions"]
+        self.assertEqual(len(sups), 1)
+        self.assertEqual(sups[0]["source"], "imap_dsn")
+        self.assertEqual(sups[0]["notes"], "smtp; 550 Sender verify failed")
+
+        with patch("app.services.email_service.gtmr_client.get_service_token", new=AsyncMock(return_value=None)):
+            em_res = self.client.get("/api/v1/email-service/api/emails/all", headers=self.headers)
+        self.assertEqual(em_res.status_code, 200, em_res.text)
+        emails = em_res.json()["emails"]
+        self.assertEqual(len(emails), 1)
+        self.assertEqual(emails[0]["send_error"], "smtp; 550 Sender verify failed")
+
 
 if __name__ == "__main__":
     unittest.main()

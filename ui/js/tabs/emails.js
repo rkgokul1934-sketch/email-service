@@ -217,6 +217,7 @@ export async function renderEmails(container) {
                     <td>
                       ${statusBadge(e.status)}
                       ${e.send_status ? `<div style="margin-top:4px">${statusBadge(e.send_status)}</div>` : ""}
+                      ${e.send_error ? `<div class="stat-sub" style="color:var(--danger,#ef4444);max-width:260px;white-space:normal;margin-top:4px">${esc(e.send_error)}</div>` : ""}
                     </td>
                     <td>👁 ${e.opens ?? 0} &nbsp; 🖱 ${e.clicks ?? 0} &nbsp; ⚠ ${e.bounces ?? 0}</td>
                     <td><span class="stat-sub">${fmtDate(e.sent_at || e.created_at)}</span></td>
