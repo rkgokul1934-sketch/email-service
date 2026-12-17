@@ -108,6 +108,11 @@ class TestEmailVerificationService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["mx_hosts"], [])
         self.assertFalse(out["dns_error"])
 
+    async def test_placeholder_email_rejected(self):
+        res = await EmailVerificationService.verify_email("you@company.com", policy={})
+        self.assertFalse(res["valid"])
+        self.assertEqual(res["reason"], "placeholder_address")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,17 @@ ROLE_PREFIXES = {
     "abuse",
 }
 
+PLACEHOLDER_EMAILS = {
+    "you@company.com",
+    "your@email.com",
+    "name@company.com",
+    "yourname@company.com",
+    "info@company.com",
+    "user@domain.com",
+    "email@domain.com",
+    "test@test.com",
+}
+
 MX_CACHE_TTL_SECONDS = 86400  # 24 hours
 
 
@@ -167,6 +178,18 @@ class EmailVerificationService:
                 "valid": False,
                 "reason": "invalid_syntax",
                 "domain": "",
+                "mx_hosts": [],
+                "is_disposable": False,
+                "is_role": False,
+                "cached": False,
+            }
+
+        if normalized in PLACEHOLDER_EMAILS:
+            return {
+                "email": normalized,
+                "valid": False,
+                "reason": "placeholder_address",
+                "domain": normalized.rsplit("@", 1)[1],
                 "mx_hosts": [],
                 "is_disposable": False,
                 "is_role": False,

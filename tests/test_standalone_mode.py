@@ -625,11 +625,28 @@ class TestStandaloneMode(unittest.TestCase):
         self.assertEqual(r_csv.status_code, 200, r_csv.text)
         self.assertEqual(r_csv.json()["imported"], 1)
 
+        csv_biz = (
+            b"Verified / Business Email,Company,Country\n"
+            b"info@timetraining.ae,Time Training,United Arab Emirates\n"
+            b"you@company.com,Placeholder,UAE\n"
+            b"N/A,Missing,UAE\n"
+        )
+        r_biz = self.client.post(
+            "/api/v1/email-service/api/leads/import-file",
+            headers=self.headers,
+            files={"file": ("uae_leads.csv", csv_biz, "text/csv")},
+        )
+        self.assertEqual(r_biz.status_code, 200, r_biz.text)
+        self.assertEqual(r_biz.json()["imported"], 1)
+        self.assertEqual(r_biz.json()["invalid"], 2)
+
         r_list = self.client.get("/api/v1/email-service/api/leads/", headers=self.headers)
         emails = {l["email"]: l for l in r_list.json()["leads"]}
         self.assertIn("priya@xlstest.io", emails)
         self.assertEqual(emails["priya@xlstest.io"]["custom_fields"].get("industry"), "Fintech")
         self.assertIn("raj@csvtest.io", emails)
+        self.assertIn("info@timetraining.ae", emails)
+        self.assertNotIn("you@company.com", emails)
 
     def test_sending_window_hhmm_and_uae_timezone(self):
         from datetime import datetime

@@ -48,10 +48,13 @@ class LeadUpdateRequest(BaseModel):
 
 
 def _normalize_and_validate_email(email: str) -> str:
-    """Normalize email and verify basic domain format."""
+    """Normalize email and verify basic domain format and reject placeholders."""
+    from app.services.email_verification_service import PLACEHOLDER_EMAILS
     clean_email = (email or "").strip().lower()
     if "@" not in clean_email or "." not in clean_email.split("@", 1)[1]:
         raise ValueError("Invalid email address")
+    if clean_email in PLACEHOLDER_EMAILS:
+        raise ValueError("Placeholder email address is not allowed")
     return clean_email
 
 
@@ -210,7 +213,10 @@ async def create_or_update_lead(
 _MAX_LEAD_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 _CELL_COL_RE = re.compile(r"^([A-Za-z]+)")
 
-_EMAIL_KEYS = {"email", "email_address", "e_mail", "work_email", "mail", "contact_email"}
+_EMAIL_KEYS = {
+    "email", "email_address", "e_mail", "work_email", "mail", "contact_email",
+    "verified_business_email", "business_email", "verified_email", "company_email",
+}
 _NAME_KEYS = {"name", "full_name", "lead_name", "contact_name"}
 _COMPANY_KEYS = {"company", "company_name", "organization", "org", "account", "business"}
 _COUNTRY_KEYS = {"country", "country_code", "location", "region"}
