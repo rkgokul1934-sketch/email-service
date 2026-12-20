@@ -194,8 +194,8 @@ export async function renderSenders(container) {
     const wrap = document.createElement("div");
     wrap.innerHTML = `
       <div class="form-group" style="margin-bottom:10px"><label>To Email</label><input id="st-to" type="email" placeholder="recipient@example.com" /></div>
-      <div class="form-group" style="margin-bottom:10px"><label>Subject</label><input id="st-subj" type="text" value="🧪 GTMR — Test Email" /></div>
-      <div class="form-group" style="margin-bottom:10px"><label>Body</label><textarea id="st-body" rows="4">Hello from GTMR Email Service test!</textarea></div>
+      <div class="form-group" style="margin-bottom:10px"><label>Subject</label><input id="st-subj" type="text" value="Test Email" /></div>
+      <div class="form-group" style="margin-bottom:10px"><label>Body</label><textarea id="st-body" rows="4">Hello from Email Outreach Service test!</textarea></div>
       <button id="st-send" class="btn btn-primary btn-sm">Send Test Email</button>
     `;
     openModal(`Send Test via ${sender.email}`, wrap);

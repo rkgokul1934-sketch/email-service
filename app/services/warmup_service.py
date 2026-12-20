@@ -420,6 +420,11 @@ class WarmupService:
         )).scalar_one_or_none()
 
         diag = dsn_info.get("diagnostic_code", "Async IMAP DSN bounce")
+        diag_low = diag.lower()
+        is_soft_bounce = any(
+            tok in diag_low
+            for tok in ("452", "450", "451", "421", "4.2.2", "overquotatemp", "out of storage", "mailbox full", "try again later", "temporarily")
+        )
         if job:
             job.status = "bounced"
             job.error_message = diag[:500]
@@ -436,8 +441,13 @@ class WarmupService:
                 email_draft_id=job.email_draft_id,
                 record_id=job.record_id,
                 event_type="bounce",
-                event_data={"source": "imap_dsn", "diagnostic_code": diag[:300]},
+                event_data={"source": "imap_dsn", "soft_bounce": is_soft_bounce, "diagnostic_code": diag[:300]},
             ))
+
+        if is_soft_bounce:
+            await db.flush()
+            logger.warning(f"📛 Async IMAP transient soft bounce recorded (not permanently suppressed) for {bounced_email}")
+            return bool(job)
 
         existing_sup = (await db.execute(
             select(EmailSuppression).where(

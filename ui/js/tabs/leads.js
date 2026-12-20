@@ -9,6 +9,7 @@ export async function renderLeads(container) {
         <p>Manage recipient contacts locally without an external CRM. Supports country/timezone windows, consent, and reply status.</p>
       </div>
       <div class="actions-row">
+        <button id="ld-analyze-all-btn" class="btn btn-sm">🌐 Analyze Websites</button>
         <button id="ld-reload-btn" class="btn btn-primary btn-sm">↻ Reload Leads</button>
       </div>
     </div>
@@ -25,6 +26,7 @@ export async function renderLeads(container) {
           <div class="form-group"><label>Company</label><input id="ld-company" type="text" placeholder="Acme Corp" /></div>
           <div class="form-group"><label>Country (e.g. USA, UK, IN)</label><input id="ld-country" type="text" placeholder="USA" /></div>
           <div class="form-group"><label>Timezone (Optional)</label><input id="ld-tz" type="text" placeholder="America/New_York" /></div>
+          <div class="form-group"><label>Website URL (Optional)</label><input id="ld-website" type="text" placeholder="https://company.com" /></div>
           <div class="actions-row" style="align-self:end">
             <label class="checkbox-row"><input id="ld-consent" type="checkbox" checked /> Opt-in Consent</label>
             <button type="submit" class="btn btn-primary btn-sm">+ Save Lead</button>
@@ -79,6 +81,7 @@ export async function renderLeads(container) {
                 <th>Lead</th>
                 <th>Company</th>
                 <th>Country / Timezone</th>
+                <th>Website Audit</th>
                 <th>Consent / Reply</th>
                 <th>Added</th>
                 <th>Actions</th>
@@ -87,10 +90,27 @@ export async function renderLeads(container) {
             <tbody>
               ${leads
                 .map(
-                  (l) => `<tr>
+                  (l) => {
+                    const a = l.website_audit;
+                    const cf = l.custom_fields || {};
+                    const rawSite = cf.website || cf.website_url || cf.company_website || cf.url || cf.domain || cf.site || "";
+                    let auditHtml = rawSite
+                      ? `<span class="stat-sub">${esc(String(rawSite).replace(/^https?:\/\//i, "").slice(0, 32))}</span><br/><span class="stat-sub">Auto before AI draft</span>`
+                      : `<span class="stat-sub">Auto before AI draft</span>`;
+                    if (a) {
+                      const isBad = a.quality_status === "needs_improvement";
+                      const badgeCls = isBad ? "badge-yellow" : "badge-green";
+                      const label = isBad ? `Needs Fix (${a.score ?? "?"}/100)` : `Good (${a.score ?? "?"}/100)`;
+                      auditHtml = `
+                        <span class="badge ${badgeCls}">${esc(label)}</span><br/>
+                        <span class="stat-sub">${esc((a.url || "").replace(/^https?:\/\//, "").slice(0, 32))}</span>
+                      `;
+                    }
+                    return `<tr>
                     <td><strong>${esc(l.name || l.email)}</strong><br/><span class="stat-sub">${esc(l.email)}</span></td>
                     <td>${esc(l.company_name || "—")}</td>
                     <td>${esc(l.country || "—")}<br/><span class="stat-sub">${esc(l.timezone || "Auto")}</span></td>
+                    <td>${auditHtml}</td>
                     <td>
                       ${l.consent ? statusBadge("verified") : statusBadge("inactive")}
                       ${l.replied ? `<span class="badge badge-green">replied</span>` : ""}
@@ -98,12 +118,14 @@ export async function renderLeads(container) {
                     <td><span class="stat-sub">${fmtDate(l.created_at)}</span></td>
                     <td>
                       <div class="actions-row">
+                        <button class="btn btn-xs" data-act="${a ? "audit" : "analyze-one"}" data-id="${l.id}" title="Inspect or analyze lead website">${a ? "🔍 Audit" : "🌐 Analyze"}</button>
                         <button class="btn btn-xs" data-act="edit" data-id="${l.id}" title="Edit Lead Details">✎ Edit</button>
                         <button class="btn btn-xs" data-act="toggle-reply" data-id="${l.id}" data-rep="${l.replied}">${l.replied ? "Unmark Replied" : "Mark Replied"}</button>
                         <button class="btn btn-xs btn-danger" data-act="del" data-id="${l.id}">Delete</button>
                       </div>
                     </td>
-                  </tr>`
+                  </tr>`;
+                  }
                 )
                 .join("")}
             </tbody>
@@ -117,7 +139,16 @@ export async function renderLeads(container) {
         const lead = leads.find((x) => String(x.id) === id);
         btn.onclick = async () => {
           try {
-            if (act === "edit" && lead) {
+            if (act === "audit" && lead) {
+              openWebsiteAuditModal(lead);
+            } else if (act === "analyze-one" && lead) {
+              btn.disabled = true;
+              btn.textContent = "Analyzing…";
+              const r = await apiFetch(`/api/leads/${id}/analyze-website?force=true`, { method: "POST" });
+              toast(`Website scored ${r.audit?.score ?? "?"}/100 (${r.audit?.quality_status || "done"})`, "success");
+              await loadLeads();
+              if (r.lead) openWebsiteAuditModal(r.lead);
+            } else if (act === "edit" && lead) {
               openEditLeadModal(lead);
             } else if (act === "toggle-reply") {
               const nextVal = btn.dataset.rep !== "true";
@@ -139,7 +170,63 @@ export async function renderLeads(container) {
     }
   }
 
+  function openWebsiteAuditModal(lead) {
+    const a = lead.website_audit || {};
+    const isBad = a.quality_status === "needs_improvement";
+    const loadLabel = a.load_ms ? `${(a.load_ms / 1000).toFixed(1)}s (${a.load_ms}ms)` : "—";
+    const perfParts = [
+      `Load: ${loadLabel}`,
+      a.performance_score !== null && a.performance_score !== undefined ? `Perf: ${a.performance_score}/100` : null,
+      a.ttfb_ms ? `TTFB: ${a.ttfb_ms}ms` : null,
+      a.total_transfer_kb ? `Payload: ${a.total_transfer_kb > 1024 ? `${(a.total_transfer_kb / 1024).toFixed(1)}MB` : `${a.total_transfer_kb}KB`}` : null,
+      a.total_images ? `Images: ${a.total_images}` : null,
+      a.resource_count ? `Requests: ${a.resource_count}` : null,
+    ].filter(Boolean);
+    const wrap = document.createElement("div");
+    wrap.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap">
+        <div>
+          <strong>${esc(a.url || "No Website URL")}</strong>
+          <div class="stat-sub">Analyzed: ${a.analyzed_at ? fmtDate(a.analyzed_at) : "—"} • Mobile Overflow: ${a.mobile_overflow ? "Yes" : "No"} • CTA Detected: ${a.has_cta ? "Yes" : "No"}</div>
+          <div class="stat-sub">${esc(perfParts.join(" • "))}</div>
+        </div>
+        <span class="badge ${isBad ? "badge-yellow" : "badge-green"}">${isBad ? "Needs Website Improvements" : "Good Website — Business Needs Angle"} (${a.score ?? "?"}/100)</span>
+      </div>
+      ${a.issues_found?.length ? `<div class="card" style="margin-bottom:10px;padding:10px"><strong>Issues Found</strong><ul style="margin:6px 0 0 18px">${a.issues_found.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      ${a.suggested_improvements?.length ? `<div class="card" style="margin-bottom:10px;padding:10px"><strong>Suggested Improvements</strong><ul style="margin:6px 0 0 18px">${a.suggested_improvements.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      ${a.business_summary ? `<div class="card" style="margin-bottom:10px;padding:10px"><strong>What Their Business Does</strong><p style="margin:6px 0 0">${esc(a.business_summary)}</p></div>` : ""}
+      ${a.identified_needs?.length ? `<div class="card" style="margin-bottom:10px;padding:10px"><strong>Identified Business / Software Needs</strong><ul style="margin:6px 0 0 18px">${a.identified_needs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      ${a.outreach_angle ? `<div class="card" style="margin-bottom:12px;padding:10px"><strong>Recommended Email Angle</strong><p style="margin:6px 0 0">${esc(a.outreach_angle)}</p></div>` : ""}
+      <div class="actions-row">
+        <button id="audit-recheck-btn" class="btn btn-primary btn-sm">↻ Re-analyze Site</button>
+        <button id="audit-close-btn" class="btn btn-sm">Close</button>
+      </div>
+    `;
+    openModal(`Website Audit — ${lead.company_name || lead.email}`, wrap);
+    wrap.querySelector("#audit-close-btn").onclick = closeModal;
+    wrap.querySelector("#audit-recheck-btn").onclick = async () => {
+      const btn = wrap.querySelector("#audit-recheck-btn");
+      btn.disabled = true;
+      btn.textContent = "Re-analyzing…";
+      try {
+        const r = await apiFetch(`/api/leads/${lead.id}/analyze-website?force=true`, { method: "POST" });
+        toast(`Updated score: ${r.audit?.score ?? "?"}/100`, "success");
+        closeModal();
+        await loadLeads();
+        if (r.lead) openWebsiteAuditModal(r.lead);
+      } catch (err) {
+        toast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = "↻ Re-analyze Site";
+      }
+    };
+  }
+
   function openEditLeadModal(lead) {
+    const cf = lead.custom_fields || {};
+    const initialWebsite = String(
+      cf.website || cf.website_url || cf.company_website || cf.url || cf.domain || cf.site || ""
+    ).trim();
     const wrap = document.createElement("div");
     wrap.innerHTML = `
       <form id="el-form">
@@ -149,6 +236,7 @@ export async function renderLeads(container) {
           <div class="form-group"><label>Company</label><input id="el-company" type="text" value="${esc(lead.company_name || "")}" /></div>
           <div class="form-group"><label>Country</label><input id="el-country" type="text" value="${esc(lead.country || "")}" /></div>
           <div class="form-group"><label>Timezone</label><input id="el-tz" type="text" placeholder="Auto" value="${esc(lead.timezone || "")}" /></div>
+          <div class="form-group"><label>Website URL</label><input id="el-website" type="text" placeholder="https://company.com" value="${esc(initialWebsite)}" /></div>
           <div class="actions-row" style="align-self:end">
             <label class="checkbox-row"><input id="el-consent" type="checkbox" ${lead.consent ? "checked" : ""} /> Opt-in Consent</label>
           </div>
@@ -164,16 +252,29 @@ export async function renderLeads(container) {
     wrap.querySelector("#el-form").onsubmit = async (ev) => {
       ev.preventDefault();
       try {
+        const nextWebsite = wrap.querySelector("#el-website").value.trim();
+        const patchBody = {
+          email: wrap.querySelector("#el-email").value.trim(),
+          name: wrap.querySelector("#el-name").value.trim(),
+          company_name: wrap.querySelector("#el-company").value.trim(),
+          country: wrap.querySelector("#el-country").value.trim(),
+          timezone: wrap.querySelector("#el-tz").value.trim(),
+          consent: wrap.querySelector("#el-consent").checked,
+        };
+        if (nextWebsite !== initialWebsite) {
+          const nextCf = { ...cf };
+          if (nextWebsite) {
+            nextCf.website = nextWebsite;
+          } else {
+            for (const k of ["website", "website_url", "company_website", "url", "domain", "site"]) {
+              delete nextCf[k];
+            }
+          }
+          patchBody.custom_fields = nextCf;
+        }
         await apiFetch(`/api/leads/${lead.id}`, {
           method: "PATCH",
-          body: {
-            email: wrap.querySelector("#el-email").value.trim(),
-            name: wrap.querySelector("#el-name").value.trim(),
-            company_name: wrap.querySelector("#el-company").value.trim(),
-            country: wrap.querySelector("#el-country").value.trim(),
-            timezone: wrap.querySelector("#el-tz").value.trim(),
-            consent: wrap.querySelector("#el-consent").checked,
-          },
+          body: patchBody,
         });
         toast("Lead updated", "success");
         closeModal();
@@ -187,6 +288,7 @@ export async function renderLeads(container) {
   document.getElementById("ld-create-form").onsubmit = async (e) => {
     e.preventDefault();
     try {
+      const website = document.getElementById("ld-website").value.trim();
       await apiFetch("/api/leads/", {
         method: "POST",
         body: {
@@ -197,6 +299,7 @@ export async function renderLeads(container) {
           timezone: document.getElementById("ld-tz").value.trim(),
           consent: document.getElementById("ld-consent").checked,
           project_id: state.projectId || null,
+          custom_fields: website ? { website } : {},
         },
       });
       toast("Lead saved", "success");
@@ -269,6 +372,27 @@ export async function renderLeads(container) {
       loadLeads();
     } catch (err) {
       toast(err.message, "error");
+    }
+  };
+
+  document.getElementById("ld-analyze-all-btn").onclick = async () => {
+    const btn = document.getElementById("ld-analyze-all-btn");
+    btn.disabled = true;
+    btn.textContent = "Analyzing…";
+    try {
+      const res = await apiFetch(`/api/leads/analyze-websites${qs({ project_id: state.projectId, limit: 10 })}`, {
+        method: "POST",
+      });
+      toast(
+        `Analyzed ${res.analyzed ?? 0} lead(s): ${res.needs_improvement ?? 0} need fixes, ${res.good ?? 0} look good`,
+        "success"
+      );
+      await loadLeads();
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🌐 Analyze Websites";
     }
   };
 

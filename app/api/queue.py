@@ -10,12 +10,12 @@ router = APIRouter(prefix="/api/queue", tags=["Email Queue"])
 
 @router.get("/stats")
 async def queue_stats(user: ServiceUser = Depends(get_current_user)):
-    return await EmailQueueService.get_stats()
+    return await EmailQueueService.get_stats(client_id=str(user.client_id))
 
 
 @router.get("/log")
 async def queue_log(limit: int = 50, user: ServiceUser = Depends(get_current_user)):
-    entries = await EmailQueueService.get_log(limit=min(limit, 200))
+    entries = await EmailQueueService.get_log(limit=min(limit, 200), client_id=str(user.client_id))
     return {"entries": entries, "total": len(entries)}
 
 
@@ -33,7 +33,7 @@ async def stop_worker(user: ServiceUser = Depends(get_admin_user)):
 
 @router.post("/scan")
 async def trigger_scan(user: ServiceUser = Depends(get_admin_user)):
-    enqueued = await EmailQueueService.scan_for_eligible()
+    enqueued = await EmailQueueService.scan_for_eligible(client_id=str(user.client_id))
     return {"enqueued": enqueued, "message": f"Found and enqueued {enqueued} leads for email generation"}
 
 

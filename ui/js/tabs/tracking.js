@@ -23,7 +23,7 @@ export async function renderTracking(container) {
           </div>
           <div class="form-group" style="grid-column:1 / -1">
             <label>Destination URL (for click test)</label>
-            <input id="trk-url" value="https://www.gtmer.ai/pricing" />
+            <input id="trk-url" value="https://example.com/pricing" />
           </div>
         </div>
         <div class="actions-row" style="margin-bottom:10px">

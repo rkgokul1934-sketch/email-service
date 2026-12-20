@@ -2,6 +2,7 @@
 GTMR Email Service - Standalone Leads / Contacts API
 Allows managing recipient leads locally without an external CRM / core API.
 """
+import asyncio
 import csv
 import io
 import re
@@ -64,6 +65,31 @@ class LeadBulkImportRequest(BaseModel):
 
 
 def _lead_to_dict(lead: LocalLead) -> dict:
+    cf = dict(lead.custom_fields or {})
+    raw_audit = cf.get("_website_audit") if isinstance(cf.get("_website_audit"), dict) else None
+    audit_summary = None
+    if raw_audit:
+        audit_summary = {
+            "url": raw_audit.get("url", ""),
+            "reachable": bool(raw_audit.get("reachable", False)),
+            "score": raw_audit.get("score"),
+            "performance_score": raw_audit.get("performance_score"),
+            "quality_status": raw_audit.get("quality_status", ""),
+            "load_ms": raw_audit.get("load_ms"),
+            "ttfb_ms": raw_audit.get("ttfb_ms"),
+            "total_transfer_kb": raw_audit.get("total_transfer_kb"),
+            "resource_count": raw_audit.get("resource_count"),
+            "total_images": raw_audit.get("total_images"),
+            "render_blocking_scripts": raw_audit.get("render_blocking_scripts"),
+            "mobile_overflow": bool(raw_audit.get("mobile_overflow", False)),
+            "has_cta": bool(raw_audit.get("has_cta", True)),
+            "issues_found": raw_audit.get("issues_found") or [],
+            "suggested_improvements": raw_audit.get("suggested_improvements") or [],
+            "business_summary": raw_audit.get("business_summary", ""),
+            "identified_needs": raw_audit.get("identified_needs") or [],
+            "outreach_angle": raw_audit.get("outreach_angle", ""),
+            "analyzed_at": raw_audit.get("analyzed_at"),
+        }
     return {
         "id": str(lead.id),
         "client_id": str(lead.client_id),
@@ -76,7 +102,8 @@ def _lead_to_dict(lead: LocalLead) -> dict:
         "consent": lead.consent,
         "replied": lead.replied,
         "replied_at": lead.replied_at.isoformat() if lead.replied_at else None,
-        "custom_fields": lead.custom_fields or {},
+        "custom_fields": {k: v for k, v in cf.items() if not str(k).startswith("_")},
+        "website_audit": audit_summary,
         "created_at": lead.created_at.isoformat() if lead.created_at else None,
     }
 
@@ -165,10 +192,19 @@ async def _enqueue_leads_for_generation(db: AsyncSession, leads: List[LocalLead]
 
     queued = 0
     try:
+        from app.models.email_suppression import EmailSuppression
         r = await EmailQueueService.get_redis()
         existing_q = await r.zrange(QUEUE_KEY, 0, -1)
         for ld in leads:
             if ld.replied:
+                continue
+            is_sup = (await db.execute(
+                select(EmailSuppression.id).where(
+                    EmailSuppression.client_id == ld.client_id,
+                    EmailSuppression.email == (ld.email or "").strip().lower(),
+                ).limit(1)
+            )).scalar_one_or_none()
+            if is_sup:
                 continue
             has_draft = (await db.execute(
                 select(EmailDraft.id).where(EmailDraft.record_id == ld.id).limit(1)
@@ -459,6 +495,101 @@ async def import_leads_file(
     res = await _import_lead_items(db, user.client_id, pid_uuid, items, pre_invalid=pre_invalid)
     res["filename"] = file.filename
     return res
+
+
+@router.post("/analyze-websites")
+async def analyze_lead_websites(
+    project_id: Optional[UUID] = Query(None),
+    limit: int = Query(10, ge=1, le=50),
+    force: bool = Query(False),
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Inspect websites for saved leads (UX look/behavior + business needs) and cache audits."""
+    from app.services.lead_website_analyzer import LeadWebsiteAnalyzer, resolve_lead_website_url
+    from app.services.soul_service import SoulService
+
+    soul = await SoulService.resolve_standalone_soul(db, user.client_id)
+    q = select(LocalLead).where(LocalLead.client_id == user.client_id)
+    if project_id:
+        q = q.where(LocalLead.project_id == project_id)
+    q = q.order_by(LocalLead.created_at.desc()).limit(200)
+    leads = (await db.execute(q)).scalars().all()
+
+    targets: List[LocalLead] = []
+    for ld in leads:
+        cf = ld.custom_fields or {}
+        if not force and isinstance(cf.get("_website_audit"), dict) and cf["_website_audit"].get("analyzed_at"):
+            continue
+        targets.append(ld)
+        if len(targets) >= limit:
+            break
+
+    if not targets:
+        return {"analyzed": 0, "needs_improvement": 0, "good": 0, "leads": []}
+
+    sem = asyncio.Semaphore(2)
+
+    async def _analyze_one(ld: LocalLead):
+        cf = dict(ld.custom_fields or {})
+        lead_data = {"email": ld.email, "name": ld.name, "company_name": ld.company_name, "country": ld.country, **cf}
+        url = resolve_lead_website_url(lead_data)
+        async with sem:
+            return await LeadWebsiteAnalyzer.analyze_website(url, lead_data=lead_data, soul=soul)
+
+    results = await asyncio.gather(*(_analyze_one(ld) for ld in targets))
+    needs_imp_cnt = 0
+    good_cnt = 0
+    for ld, (audit, web_txt) in zip(targets, results):
+        cf = dict(ld.custom_fields or {})
+        stored = dict(audit)
+        if web_txt:
+            stored["_pages_text"] = web_txt[:8000]
+        cf["_website_audit"] = stored
+        if audit.get("business_summary"):
+            cf["_soul_summary"] = {
+                "business_summary": audit["business_summary"],
+                "identified_needs": audit.get("identified_needs") or [],
+                "outreach_angle": audit.get("outreach_angle") or "",
+                "website_quality": audit.get("quality_status"),
+                "website_score": audit.get("score"),
+            }
+        ld.custom_fields = cf
+        if audit.get("quality_status") == "needs_improvement":
+            needs_imp_cnt += 1
+        else:
+            good_cnt += 1
+
+    await db.commit()
+    return {
+        "analyzed": len(targets),
+        "needs_improvement": needs_imp_cnt,
+        "good": good_cnt,
+        "leads": [_lead_to_dict(ld) for ld in targets],
+    }
+
+
+@router.post("/{lead_id}/analyze-website")
+async def analyze_single_lead_website(
+    lead_id: UUID,
+    force: bool = Query(True),
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Inspect a single lead's website look/behavior and business needs."""
+    from app.services.lead_website_analyzer import LeadWebsiteAnalyzer
+    from app.services.soul_service import SoulService
+
+    lead = (await db.execute(
+        select(LocalLead).where(LocalLead.id == lead_id, LocalLead.client_id == user.client_id)
+    )).scalar_one_or_none()
+    if not lead:
+        raise HTTPException(404, "Lead not found")
+
+    soul = await SoulService.resolve_standalone_soul(db, user.client_id)
+    audit, _ = await LeadWebsiteAnalyzer.ensure_lead_audit(db, lead, soul=soul, force=force)
+    await db.commit()
+    return {"lead": _lead_to_dict(lead), "audit": audit}
 
 
 @router.patch("/{lead_id}")

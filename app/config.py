@@ -7,9 +7,10 @@ from typing import Optional
 
 
 class Settings(BaseSettings):
-    APP_NAME: str = "GTMR Email Service"
+    APP_NAME: str = "Email Outreach Service"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = True
+    STANDALONE_MODE: bool = True
 
     # Own database
     DATABASE_URL: str = "postgresql+asyncpg://email:email_secret@email-db:5432/email_db"
@@ -17,10 +18,10 @@ class Settings(BaseSettings):
     # Shared Redis (DB 1)
     REDIS_URL: str = "redis://redis:6379/1"
 
-    # GTMR API (internal Docker network or ALB)
-    GTMR_API_URL: str = "https://dev.gtmer.ai/api/v1"
-    GTMR_SERVICE_KEY: str = "gtmr-email-service-key-change-in-production"
-    ANALYTICS_SERVICE_URL: str = "http://analytics-service:8003"
+    # External CRM / Analytics integrations (disabled by default in STANDALONE_MODE)
+    GTMR_API_URL: str = ""
+    GTMR_SERVICE_KEY: str = ""
+    ANALYTICS_SERVICE_URL: str = ""
 
     # JWT (shared with GTMR for token validation)
     JWT_SECRET_KEY: str = "dev-secret-key-do-not-use-in-prod"

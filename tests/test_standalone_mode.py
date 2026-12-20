@@ -333,7 +333,7 @@ class TestStandaloneMode(unittest.TestCase):
         )
         self.assertEqual(
             build_recipient_greeting({"name": "", "company_name": ""}),
-            ("there", "Hi there,"),
+            ("team", "Hi team,"),
         )
         ctx = _build_substitution_context({"name": "", "company_name": "Peniel Technology LLC"})
         self.assertEqual(ctx["greeting"], "Hi Peniel Technology LLC team,")
@@ -817,6 +817,676 @@ class TestStandaloneMode(unittest.TestCase):
         self.assertEqual(data["sending_windows"]["windows"][0]["start"], "10:30")
         self.assertTrue(data["deliverability_guardrails"]["require_dns_verification"])
         self.assertFalse(data["deliverability_guardrails"]["use_recipient_timezone"])
+
+    def test_multi_account_template_and_queue_isolation(self):
+        from app.config import settings
+
+        other_client_id = uuid.uuid4()
+        other_user = LocalUser(
+            id=uuid.uuid4(),
+            client_id=other_client_id,
+            email="other@local.dev",
+            name="Other",
+            role="admin",
+            password_hash=_hash_password("pass123"),
+        )
+        other_headers = {"Authorization": f"Bearer {_issue_access_token(other_user)}"}
+
+        # 1. Templates must stay isolated per client_id even when DEBUG=True
+        with patch.object(settings, "DEBUG", True):
+            r_a = self.client.post(
+                "/api/v1/email-service/api/templates/",
+                headers=self.headers,
+                json={"name": "Account A Template", "subject": "Hi A", "body": "Body A"},
+            )
+            self.assertEqual(r_a.status_code, 200, r_a.text)
+            tpl_a_id = r_a.json()["id"]
+
+            r_b = self.client.post(
+                "/api/v1/email-service/api/templates/",
+                headers=other_headers,
+                json={"name": "Account B Template", "subject": "Hi B", "body": "Body B"},
+            )
+            self.assertEqual(r_b.status_code, 200, r_b.text)
+            tpl_b_id = r_b.json()["id"]
+
+            list_a = self.client.get("/api/v1/email-service/api/templates/", headers=self.headers)
+            list_b = self.client.get("/api/v1/email-service/api/templates/", headers=other_headers)
+            self.assertEqual([t["id"] for t in list_a.json()["templates"]], [tpl_a_id])
+            self.assertEqual([t["id"] for t in list_b.json()["templates"]], [tpl_b_id])
+
+            cross_get = self.client.get(f"/api/v1/email-service/api/templates/{tpl_a_id}", headers=other_headers)
+            self.assertEqual(cross_get.status_code, 404)
+
+        # 2. Send queue jobs, sender health, stats, retry, and pause must be isolated by client_id
+        proj_a = uuid.uuid4()
+        proj_b = uuid.uuid4()
+        sender_a = uuid.uuid4()
+        sender_b = uuid.uuid4()
+        job_a = uuid.uuid4()
+        job_b = uuid.uuid4()
+
+        async def _seed_queue():
+            async with self.SessionLocal() as db:
+                db.add(SenderIdentity(
+                    id=sender_a,
+                    client_id=self.client_id,
+                    email="sender-a@example.com",
+                    display_name="Sender A",
+                    smtp_host="smtp.example.com",
+                    smtp_port=587,
+                    smtp_username="sender-a@example.com",
+                    smtp_password_encrypted="enc",
+                    domain="example.com",
+                    is_active=True,
+                ))
+                db.add(SenderIdentity(
+                    id=sender_b,
+                    client_id=other_client_id,
+                    email="sender-b@example.org",
+                    display_name="Sender B",
+                    smtp_host="smtp.example.org",
+                    smtp_port=587,
+                    smtp_username="sender-b@example.org",
+                    smtp_password_encrypted="enc",
+                    domain="example.org",
+                    is_active=True,
+                ))
+                db.add(EmailSendJob(
+                    id=job_a,
+                    client_id=self.client_id,
+                    email_draft_id=uuid.uuid4(),
+                    sender_id=sender_a,
+                    record_id=uuid.uuid4(),
+                    project_id=proj_a,
+                    recipient_email="lead-a@example.com",
+                    status="failed",
+                    error_message="err A",
+                ))
+                db.add(EmailSendJob(
+                    id=job_b,
+                    client_id=other_client_id,
+                    email_draft_id=uuid.uuid4(),
+                    sender_id=sender_b,
+                    record_id=uuid.uuid4(),
+                    project_id=proj_b,
+                    recipient_email="lead-b@example.org",
+                    status="failed",
+                    error_message="err B",
+                ))
+                await db.commit()
+
+        asyncio.run(_seed_queue())
+
+        with patch("app.api.send_queue.AsyncSessionFactory", self.SessionLocal), \
+             patch("app.services.email_sender_service.AsyncSessionFactory", self.SessionLocal):
+            jobs_a = self.client.get("/api/v1/email-service/api/send-queue/jobs", headers=self.headers)
+            self.assertEqual(jobs_a.status_code, 200, jobs_a.text)
+            self.assertEqual([j["recipient_email"] for j in jobs_a.json()["jobs"]], ["lead-a@example.com"])
+
+            health_a = self.client.get("/api/v1/email-service/api/send-queue/health", headers=self.headers)
+            self.assertEqual(health_a.status_code, 200, health_a.text)
+            self.assertEqual([s["email"] for s in health_a.json()["senders"]], ["sender-a@example.com"])
+
+            cb_a = self.client.get("/api/v1/email-service/api/send-queue/senders/health", headers=self.headers)
+            self.assertEqual(cb_a.status_code, 200, cb_a.text)
+            self.assertEqual([s["email"] for s in cb_a.json()["senders"]], ["sender-a@example.com"])
+
+            stats_a = self.client.get("/api/v1/email-service/api/send-queue/stats", headers=self.headers)
+            self.assertEqual(stats_a.status_code, 200, stats_a.text)
+            self.assertEqual(stats_a.json()["total_failed"], 1)
+
+            cross_retry = self.client.post(f"/api/v1/email-service/api/send-queue/retry/{job_b}", headers=self.headers)
+            self.assertEqual(cross_retry.status_code, 404)
+
+            cross_pause = self.client.post(
+                f"/api/v1/email-service/api/send-queue/pause/{other_client_id}",
+                headers=self.headers,
+            )
+            self.assertEqual(cross_pause.status_code, 403)
+
+    def test_per_login_soul_analyze_and_no_gtmr_or_hi_there(self):
+        from app.core.ai_provider import _post_process_body, bedrock_ai, build_recipient_greeting
+
+        # 1. Decision maker custom column and company greeting resolution
+        self.assertEqual(
+            build_recipient_greeting({
+                "name": "",
+                "company_name": "Health Call Clinic",
+                "decision_maker_ceo_md_founder": "Dr. Minhaz Hussain (Director)",
+            }),
+            ("Dr. Minhaz", "Hi Dr. Minhaz,"),
+        )
+        dedup_signoff = _post_process_body(
+            "Hi Set Hub team,\n\nQuick note about Dubai workflows.",
+            lead_first_name="there",
+            sender_first_name="Annular Technologies",
+            sender_company="Annular Technologies",
+            greeting_line="Hi Set Hub team,",
+        )
+        self.assertEqual(dedup_signoff.count("Annular Technologies"), 1)
+        self.assertIn("Best regards,\nAnnular Technologies", dedup_signoff)
+        self.assertNotIn("GTMR", dedup_signoff)
+
+        # 2. Per-login Soul separation and URL analyze endpoint
+        other_user = LocalUser(
+            id=uuid.uuid4(),
+            client_id=uuid.uuid4(),
+            email="second-login@local.dev",
+            name="Second Login",
+            role="admin",
+            password_hash=_hash_password("pass123"),
+        )
+        other_headers = {"Authorization": f"Bearer {_issue_access_token(other_user)}"}
+
+        fake_html = """
+        <html>
+          <head>
+            <title>Annular Technologies | Custom Software</title>
+            <meta name="description" content="Custom software, cloud engineering, and workflow automation." />
+          </head>
+          <body>
+            <h1>Engineering tailored software for growing teams</h1>
+            <a href="/about">About</a>
+            <p>We help healthcare and consulting businesses replace manual spreadsheets.</p>
+          </body>
+        </html>
+        """
+
+        class _FakeResp:
+            def __init__(self, url, text):
+                self.status_code = 200
+                self.url = url
+                self.text = text
+                self.headers = {"content-type": "text/html"}
+
+        class _FakeHttpClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, **kwargs):
+                return _FakeResp(url, fake_html)
+
+        with patch("app.services.soul_service.httpx.AsyncClient", _FakeHttpClient), \
+             patch("app.services.soul_service.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]), \
+             patch.object(bedrock_ai, "chat", new=AsyncMock(return_value='{"company_name":"Annular Technologies","tagline":"Tailored software","summary":"We build custom software.","services":"Web & cloud software","value_proposition":"Replace manual workflows","target_audience":"SMEs","tone":"consultative"}')):
+            res_analyze = self.client.post(
+                "/api/v1/email-service/api/soul/analyze",
+                headers=self.headers,
+                json={"website_url": "https://annulartek.com", "save": True},
+            )
+        self.assertEqual(res_analyze.status_code, 200, res_analyze.text)
+        body_a = res_analyze.json()
+        self.assertTrue(body_a["exists"])
+        self.assertEqual(body_a["company_name"], "Annular Technologies")
+
+        # Account B remains completely empty / separate
+        res_b = self.client.get("/api/v1/email-service/api/soul/", headers=other_headers)
+        self.assertEqual(res_b.status_code, 200, res_b.text)
+        self.assertFalse(res_b.json()["exists"])
+        self.assertEqual(res_b.json()["company_name"], "")
+
+        # 3. Free-form EmailService.generate_email uses saved LocalSoul, decision-maker/company greeting, and NO GTMR
+        proj_id = uuid.uuid4()
+        lead_id = uuid.uuid4()
+
+        async def _seed_and_generate():
+            async with self.SessionLocal() as db:
+                db.add(SenderIdentity(
+                    id=uuid.uuid4(),
+                    client_id=self.client_id,
+                    email="testemail@annulartek.com",
+                    display_name="Annular Technologies",
+                    smtp_host="smtp.gmail.com",
+                    smtp_port=587,
+                    smtp_username="testemail@annulartek.com",
+                    smtp_password_encrypted="enc",
+                    domain="annulartek.com",
+                    is_active=True,
+                    is_verified=True,
+                ))
+                db.add(LocalLead(
+                    id=lead_id,
+                    client_id=self.client_id,
+                    project_id=proj_id,
+                    email="ops@sethub.ae",
+                    name="",
+                    company_name="Set Hub",
+                ))
+                await db.commit()
+
+                captured_prompts = []
+
+                async def _fake_chat(messages, **kwargs):
+                    captured_prompts.append(messages[0]["content"])
+                    return SimpleNamespace(text='{"subject":"Dubai operations workflow","body":"Hi there,\\n\\nSet Hub handles fast company setups in Dubai.\\n\\nWould a quick chat make sense?\\n\\nBest,\\nAnnular Technologies","tone_used":"professional","personalization_notes":"Used company","suggested_send_time":"","confidence_score":88}')
+
+                with patch("app.services.email_service.gtmr_client.get_record", new=AsyncMock(return_value=None)), \
+                     patch("app.services.email_service.gtmr_client.get_soul", new=AsyncMock(return_value=None)), \
+                     patch("app.services.email_service.gtmr_client.get_sender_profile", new=AsyncMock(return_value={})), \
+                     patch("app.services.email_service.gtmr_client.get_notes", new=AsyncMock(return_value=[])), \
+                     patch.object(bedrock_ai, "chat_with_usage", side_effect=_fake_chat):
+                    gen = await EmailService.generate_email(
+                        db=db,
+                        project_id=proj_id,
+                        record_id=lead_id,
+                        client_id=self.client_id,
+                        user_id=self.user_id,
+                        token="",
+                        email_type="cold_outreach",
+                    )
+
+                self.assertIn("Annular Technologies", captured_prompts[0])
+                self.assertNotIn("GTMR", captured_prompts[0])
+                self.assertTrue(gen["email"].body.startswith("Hi Set Hub team,"))
+                self.assertNotIn("GTMR", gen["email"].body)
+
+        asyncio.run(_seed_and_generate())
+
+    def test_lead_website_analyzer_two_branches_and_endpoints(self):
+        from app.core.ai_provider import bedrock_ai
+        from app.models.email_template import EmailTemplate
+        from app.models.local_soul import LocalSoul
+        from app.services.lead_website_analyzer import LeadWebsiteAnalyzer
+
+        bad_html = """
+        <html><head><title>Old Clinic</title></head>
+        <body><h1>Clinic</h1><p>Short page.</p></body></html>
+        """
+        good_html = """
+        <html>
+          <head>
+            <title>Apex Logistics | UAE Freight Automation</title>
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <meta name="description" content="Enterprise customs clearance and cold-chain fleet logistics across Dubai and Abu Dhabi." />
+          </head>
+          <body>
+            <header><nav><a href="/about">About</a><a href="/contact">Book Consultation</a></nav></header>
+            <h1>Automated Cold-Chain Logistics Across the UAE</h1>
+            <p>Apex Logistics operates temperature-monitored fleets, customs portals, and real-time warehouse dispatch for pharma and retail distributors across the Emirates.</p>
+          </body>
+        </html>
+        """
+
+        async def _run():
+            async with self.SessionLocal() as db:
+                db.add(LocalSoul(
+                    client_id=self.client_id,
+                    company_name="Annular Technologies",
+                    website_url="https://annulartek.com",
+                    summary="Custom web, mobile, and workflow automation engineering.",
+                    services="UI/UX redesign, web performance, custom portals, automation",
+                ))
+                proj_id = uuid.uuid4()
+                db.add(EmailTemplate(
+                    id=uuid.uuid4(),
+                    client_id=self.client_id,
+                    project_id=proj_id,
+                    name="Smart Branch Tpl",
+                    subject="{[ai: short subject for {{company_name}}]}",
+                    body="{{greeting}}\n\n{[ai: opening based on website audit]}\n\n{[ai: pitch Annular Technologies]}\n\nBest regards,\nAnnular Technologies",
+                    is_active=True,
+                ))
+                bad_lead = LocalLead(
+                    id=uuid.uuid4(),
+                    client_id=self.client_id,
+                    project_id=proj_id,
+                    email="owner@oldclinic.ae",
+                    name="",
+                    company_name="Old Clinic",
+                    custom_fields={"website": "https://oldclinic.ae"},
+                )
+                good_lead = LocalLead(
+                    id=uuid.uuid4(),
+                    client_id=self.client_id,
+                    project_id=proj_id,
+                    email="ops@apexlogistics.ae",
+                    name="Tariq Ali",
+                    company_name="Apex Logistics",
+                    custom_fields={"website": "https://apexlogistics.ae"},
+                )
+                db.add(bad_lead)
+                db.add(good_lead)
+                await db.commit()
+
+                async def _fake_pw(url):
+                    if "oldclinic" in url:
+                        return {
+                            "method": "playwright",
+                            "timed_out": False,
+                            "status_code": 200,
+                            "final_url": "http://oldclinic.ae",
+                            "is_https": False,
+                            "load_ms": 12311,
+                            "ttfbMs": 1450,
+                            "totalTransferKb": 4200,
+                            "resourceCount": 95,
+                            "renderBlockingScripts": 6,
+                            "js_errors_count": 2,
+                            "mobile_overflow": True,
+                            "brokenImages": 2,
+                            "totalImages": 152,
+                            "h1": "Clinic",
+                            "hasViewportMeta": False,
+                            "wordCount": 12,
+                            "hasForm": False,
+                            "hasCta": False,
+                            "hasNav": False,
+                            "desktopOverflow": True,
+                            "html": bad_html,
+                        }
+                    return {
+                        "method": "playwright",
+                        "status_code": 200,
+                        "final_url": "https://apexlogistics.ae",
+                        "is_https": True,
+                        "load_ms": 850,
+                        "js_errors_count": 0,
+                        "mobile_overflow": False,
+                        "brokenImages": 0,
+                        "h1": "Automated Cold-Chain Logistics Across the UAE",
+                        "hasViewportMeta": True,
+                        "wordCount": 240,
+                        "hasForm": True,
+                        "hasCta": True,
+                        "hasNav": True,
+                        "desktopOverflow": False,
+                        "html": good_html,
+                    }
+
+                class _FakeResp:
+                    def __init__(self, url):
+                        self.status_code = 200
+                        self.url = url
+                        self.text = good_html
+                        self.headers = {"content-type": "text/html"}
+
+                class _FakeHttp:
+                    def __init__(self, *args, **kwargs):
+                        pass
+                    async def __aenter__(self):
+                        return self
+                    async def __aexit__(self, *args):
+                        return False
+                    async def get(self, url, **kwargs):
+                        return _FakeResp(url)
+
+                captured_prompts = []
+
+                async def _fake_chat(messages, **kwargs):
+                    txt = messages[0]["content"]
+                    captured_prompts.append(txt)
+                    if "<<<FILL_1>>>" in txt:
+                        return SimpleNamespace(text="<<<FILL_1>>>\nQuick website idea for you\n<<<FILL_2>>>\nNoticed mobile layout and speed delays on your site.\n<<<FILL_3>>>\nAnnular Technologies modernizes web UX and booking flows.")
+                    if "oldclinic" in txt:
+                        return SimpleNamespace(text='{"quality_status":"needs_improvement","score":35,"issues_found":["Not using HTTPS","Mobile horizontal overflow"],"suggested_improvements":["Add HTTPS and responsive mobile layout"],"business_summary":"Local healthcare clinic in UAE.","identified_needs":["Mobile booking portal"],"outreach_angle":"Highlight mobile UX and SSL fixes."}')
+                    return SimpleNamespace(text='{"quality_status":"good","score":88,"issues_found":[],"suggested_improvements":[],"business_summary":"UAE cold-chain logistics and customs portal provider.","identified_needs":["Automated warehouse dispatch portal","Live shipment tracking API"],"outreach_angle":"Pitch custom dispatch and tracking automation for their fleet."}')
+
+                async def _fake_chat_str(messages, **kwargs):
+                    return (await _fake_chat(messages, **kwargs)).text
+
+                with patch("app.services.lead_website_analyzer._inspect_with_playwright", side_effect=_fake_pw), \
+                     patch("app.services.lead_website_analyzer.httpx.AsyncClient", _FakeHttp), \
+                     patch("app.services.soul_service.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]), \
+                     patch("app.services.email_service.gtmr_client.get_record", new=AsyncMock(return_value=None)), \
+                     patch("app.services.email_service.gtmr_client.get_soul", new=AsyncMock(return_value=None)), \
+                     patch("app.services.email_service.gtmr_client.get_sender_profile", new=AsyncMock(return_value={})), \
+                     patch("app.services.email_service.gtmr_client.get_notes", new=AsyncMock(return_value=[])), \
+                     patch.object(bedrock_ai, "chat", side_effect=_fake_chat_str), \
+                     patch.object(bedrock_ai, "chat_with_usage", side_effect=_fake_chat):
+                    gen_bad = await EmailService.generate_email(
+                        db=db, project_id=proj_id, record_id=bad_lead.id,
+                        client_id=self.client_id, user_id=self.user_id, token="", email_type="cold_outreach",
+                    )
+                    gen_good = await EmailService.generate_email(
+                        db=db, project_id=proj_id, record_id=good_lead.id,
+                        client_id=self.client_id, user_id=self.user_id, token="", email_type="cold_outreach",
+                    )
+
+                self.assertEqual(gen_bad["email"].ai_metadata["website_quality"], "needs_improvement")
+                self.assertLess(gen_bad["email"].ai_metadata["website_score"], 70)
+                self.assertEqual(gen_good["email"].ai_metadata["website_quality"], "good")
+                self.assertTrue(any("BRANCH A" in p and "12.3s" in p and "152 images" in p for p in captured_prompts))
+                self.assertTrue(any("BRANCH B" in p and "Automated warehouse dispatch portal" in p for p in captured_prompts))
+                await db.commit()
+                return str(bad_lead.id)
+
+        bad_lead_id = asyncio.run(_run())
+
+        # Cached audit returned through leads list and exposes performance telemetry + fixes
+        list_res = self.client.get("/api/v1/email-service/api/leads/", headers=self.headers)
+        self.assertEqual(list_res.status_code, 200)
+        audits = {ld["id"]: ld["website_audit"] for ld in list_res.json()["leads"]}
+        bad_audit = audits[bad_lead_id]
+        self.assertEqual(bad_audit["quality_status"], "needs_improvement")
+        self.assertLess(bad_audit["performance_score"], 65)
+        self.assertEqual(bad_audit["load_ms"], 12311)
+        self.assertEqual(bad_audit["total_images"], 152)
+        self.assertTrue(any("slow webpage load performance" in x.lower() for x in bad_audit["issues_found"]))
+        self.assertTrue(any("webp" in x.lower() or "caching" in x.lower() for x in bad_audit["suggested_improvements"]))
+
+    def test_pure_standalone_isolation_soft_bounce_and_dns_blip_protection(self):
+        from app.analytics_client import analytics_client
+        from app.core.local_redis import LocalMemoryRedis
+        from app.gtmr_client import gtmr_client
+        from app.models.email_suppression import EmailSuppression
+        from app.services.domain_health_service import DomainHealthService
+        from app.services.email_queue_service import EmailQueueService
+
+        async def _run():
+            # 1. Standalone external clients make zero HTTP calls
+            with patch("httpx.AsyncClient") as http_mock:
+                self.assertIsNone(await gtmr_client.get_record("p", "r"))
+                self.assertEqual(await gtmr_client.get_projects(), [])
+                self.assertIsNone(await analytics_client.prepare_email("<p>x</p>", "tok"))
+                self.assertFalse(await analytics_client.register_identity_map("t", "p", "c"))
+                http_mock.assert_not_called()
+
+            # 2. Soft 452 bounce does not permanently suppress, while hard 550 does; and queue skips suppressed
+            async with self.SessionLocal() as db:
+                sender = SenderIdentity(
+                    id=uuid.uuid4(),
+                    client_id=self.client_id,
+                    email="sender@annulartek.com",
+                    display_name="Annular Technologies",
+                    smtp_host="smtp.gmail.com",
+                    smtp_port=587,
+                    smtp_username="sender@annulartek.com",
+                    smtp_password_encrypted="enc",
+                    domain="annulartek.com",
+                    is_active=True,
+                    is_verified=True,
+                    dns_records={
+                        "spf": {"found": True, "value": "v=spf1 ~all"},
+                        "dkim": {"found": True, "selector": "google", "value": "v=DKIM1"},
+                        "dmarc": {"found": True, "policy": "quarantine", "value": "v=DMARC1; p=quarantine"},
+                        "mx": {"found": True, "servers": ["smtp.google.com"]},
+                    },
+                    stats={"breach_reset_at": datetime.now(timezone.utc).isoformat()},
+                )
+                db.add(sender)
+
+                proj = uuid.uuid4()
+                d_soft = EmailDraft(id=uuid.uuid4(), client_id=self.client_id, project_id=proj, record_id=uuid.uuid4(), email_type="cold_outreach", subject="Soft", body="Hi", status="sent")
+                j_soft = EmailSendJob(id=uuid.uuid4(), client_id=self.client_id, project_id=proj, email_draft_id=d_soft.id, sender_id=sender.id, record_id=d_soft.record_id, recipient_email="quota@example.com", status="sent")
+                db.add(d_soft); db.add(j_soft)
+                await db.commit()
+
+                await WarmupService.process_bounce_dsn(db, sender, {
+                    "bounced_email": "quota@example.com",
+                    "diagnostic_code": "smtp; 452-4.2.2 The recipient's inbox is out of storage space OverQuotaTemp",
+                })
+                await db.commit()
+
+                soft_sup = (await db.execute(
+                    select(EmailSuppression).where(EmailSuppression.email == "quota@example.com")
+                )).scalar_one_or_none()
+                self.assertIsNone(soft_sup)
+
+                # Hard bounce suppresses and standalone scanner skips suppressed leads
+                await WarmupService.process_bounce_dsn(db, sender, {
+                    "bounced_email": "bad@example.com",
+                    "diagnostic_code": "smtp; 550-No Such User Here",
+                })
+                db.add(LocalLead(id=uuid.uuid4(), client_id=self.client_id, project_id=proj, email="bad@example.com", company_name="BadCo"))
+                db.add(LocalLead(id=uuid.uuid4(), client_id=self.client_id, project_id=proj, email="good@example.com", company_name="GoodCo"))
+                await db.commit()
+
+                # DNS blip (all-fail on previously verified sender) preserves verified state & high score
+                all_fail_dns = {
+                    "domain": "annulartek.com",
+                    "records": {"spf": {"found": False}, "dkim": {"found": False}, "dmarc": {"found": False}, "mx": {"found": False, "servers": []}},
+                    "spf_status": "fail", "dkim_status": "missing", "dmarc_status": "fail", "mx_found": False,
+                }
+                clean_dnsbl = {"blacklist_status": "clean", "listed_on": [], "checked_zones": [], "smtp_ip": "1.2.3.4"}
+                with patch.object(DomainHealthService, "check_dns_records", AsyncMock(return_value=all_fail_dns)), \
+                     patch.object(DomainHealthService, "check_dnsbl_blacklists", AsyncMock(return_value=clean_dnsbl)):
+                    res_health = await DomainHealthService.check_sender_domain(db, sender, save_snapshot=False)
+                self.assertEqual(res_health["health_score"], 100.0)
+
+            mem_r = LocalMemoryRedis()
+            with patch("app.services.email_queue_service.AsyncSessionFactory", self.SessionLocal), \
+                 patch.object(EmailQueueService, "get_redis", new=AsyncMock(return_value=mem_r)):
+                enq = await EmailQueueService.scan_for_eligible(client_id=str(self.client_id))
+                self.assertEqual(enq, 1)  # bad@example.com skipped, only good@example.com enqueued
+                await EmailQueueService.complete("rec-a", True, "done", client_id=str(self.client_id))
+                await EmailQueueService.complete("rec-b", True, "other", client_id=str(uuid.uuid4()))
+
+                stats_mine = await EmailQueueService.get_stats(client_id=str(self.client_id))
+                self.assertEqual(stats_mine["total_completed"], 1)
+                logs_mine = await EmailQueueService.get_log(client_id=str(self.client_id))
+                self.assertEqual([l["record_id"] for l in logs_mine], ["rec-a"])
+
+        asyncio.run(_run())
+
+    def test_soul_catalog_extraction_and_70_20_10_page_matching(self):
+        from app.core.ai_provider import _format_website_audit_section
+        from app.models.local_soul import LocalSoul
+        from app.services.lead_website_analyzer import (
+            LeadWebsiteAnalyzer,
+            _match_catalog_to_pages,
+            _split_design_and_speed_issues,
+        )
+        from app.services.soul_service import SoulService
+
+        # 1. Saving catalog_items via PUT /api/soul/ preserves them and exposes them to AI prompt dict
+        save_res = self.client.put(
+            "/api/v1/email-service/api/soul/",
+            headers=self.headers,
+            json={
+                "company_name": "Annular Technologies",
+                "website_url": "https://annulartechnologies.com/",
+                "services": "Product Engineering, AI QA Automation, Animal Welfare Platforms",
+                "catalog_items": [
+                    {
+                        "name": "Prani",
+                        "category": "case_study",
+                        "url": "https://annulartechnologies.com/prani/",
+                        "short_description": "Animal welfare and pet care platform engineered by Annular Technologies.",
+                        "best_for": "animal, pet care, veterinary, wildlife, shelter",
+                    },
+                    {
+                        "name": "Autonest",
+                        "category": "product",
+                        "url": "https://annulartechnologies.com/autonest/",
+                        "short_description": "AI QA automation tool reducing software regression cycles.",
+                        "best_for": "qa testing, automation, software testing, saas",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(save_res.status_code, 200)
+        body = save_res.json()
+        self.assertEqual(len(body["catalog_items"]), 2)
+
+        async def _check_prompt_and_cache():
+            async with self.SessionLocal() as db:
+                row = await SoulService.get_soul_row(db, self.client_id)
+                prompt_soul = SoulService.to_prompt_dict(row)
+                self.assertEqual(len(prompt_soul["catalog_items"]), 2)
+
+                # 2. Match crawled lead pages (e.g. animal care & AI QA pages) to Prani & Autonest
+                lead_pages = [
+                    {
+                        "url": "https://petcare.example.com/",
+                        "title": "PetCare Home",
+                        "headings": ["Healthy Nutrition"],
+                        "text": "Welcome to PetCare",
+                    },
+                    {
+                        "url": "https://petcare.example.com/animal-veterinary-services",
+                        "title": "Animal Veterinary Care & Shelter Support",
+                        "headings": ["Animal Welfare", "Veterinary Clinics"],
+                        "text": "We build digital portals for animal welfare and pet veterinary adoption.",
+                    },
+                ]
+                matches = _match_catalog_to_pages(lead_pages, prompt_soul)
+                self.assertTrue(any(m["our_offering"] == "Prani" for m in matches))
+
+                # 3. Design vs speed separation + 70/20/10 prompt section formatting
+                design_issues, speed_note = _split_design_and_speed_issues(
+                    [
+                        "Mobile layout overflows horizontally on 390px phone screens",
+                        "Slow initial page load time (4.6s) hurting user experience and SEO",
+                    ],
+                    load_ms=4600,
+                )
+                self.assertEqual(design_issues, ["Mobile layout overflows horizontally on 390px phone screens"])
+                self.assertIn("4.6s", speed_note)
+
+                audit_section = _format_website_audit_section(
+                    {
+                        "quality_status": "needs_improvement",
+                        "score": 58,
+                        "performance_score": 60,
+                        "load_ms": 4600,
+                        "url": "https://petcare.example.com/",
+                        "page_matches": matches,
+                        "design_issues": design_issues,
+                        "speed_summary": speed_note,
+                        "issues_found": [*design_issues, "Slow initial page load time (4.6s)"],
+                    },
+                    "Annular Technologies",
+                )
+                self.assertIn("70%", audit_section)
+                self.assertIn("20%", audit_section)
+                self.assertIn("10%", audit_section)
+                self.assertIn("Prani", audit_section)
+
+                # 4. Old v1 cached audits without crawler_version>=2 automatically trigger refresh
+                stale_lead = LocalLead(
+                    id=uuid.uuid4(),
+                    client_id=self.client_id,
+                    email="team@petcare.example.com",
+                    company_name="PetCare Co",
+                    custom_fields={
+                        "website": "https://petcare.example.com/",
+                        "_website_audit": {
+                            "url": "https://petcare.example.com/",
+                            "quality_status": "needs_improvement",
+                            "analyzed_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    },
+                )
+                db.add(stale_lead)
+                await db.commit()
+                with patch.object(
+                    LeadWebsiteAnalyzer,
+                    "analyze_website",
+                    new=AsyncMock(return_value=({"crawler_version": 2, "url": "https://petcare.example.com/", "quality_status": "good", "score": 82}, "refreshed")),
+                ) as mock_analyze:
+                    audit, txt = await LeadWebsiteAnalyzer.ensure_lead_audit(db, stale_lead, soul=prompt_soul)
+                    self.assertEqual(mock_analyze.await_count, 1)
+                    self.assertEqual(audit["crawler_version"], 2)
+                    self.assertEqual(txt, "refreshed")
+
+        asyncio.run(_check_prompt_and_cache())
 
 
 if __name__ == "__main__":

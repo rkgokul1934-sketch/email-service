@@ -2,6 +2,7 @@
 GTMR Email Service - AI Provider
 Bedrock AI client for email generation.
 """
+from datetime import datetime, timezone
 import json
 import re
 from typing import Dict, Any, List, Optional
@@ -135,6 +136,18 @@ def _clean_block_content(content: str, sender_first_name: str, sender_name: str,
     return "\n".join(lines).strip()
 
 
+def _build_signature_lines(sender_name: str, sender_company: str) -> list[str]:
+    """Build deduplicated closing lines for email sign-offs."""
+    lines = ["Best regards,"]
+    name_clean = (sender_name or "").strip()
+    comp_clean = (sender_company or "").strip()
+    if name_clean:
+        lines.append(name_clean)
+    if comp_clean and comp_clean.lower() != name_clean.lower():
+        lines.append(comp_clean)
+    return lines
+
+
 def _post_process_body(
     body: str,
     lead_first_name: str,
@@ -172,11 +185,7 @@ def _post_process_body(
                   (company_lower and company_lower in last_200) or \
                   any(last_200.rstrip().endswith(w) for w in ("best", "regards", "thanks", "cheers", "warmly"))
     if not has_signoff:
-        parts = ["", "Best,"]
-        if sender_first_name:
-            parts.append(sender_first_name)
-        if sender_company:
-            parts.append(sender_company)
+        parts = ["", *_build_signature_lines(sender_first_name, sender_company)]
         body = body + "\n" + "\n".join(parts)
 
     return body
@@ -208,11 +217,33 @@ def build_recipient_greeting(lead_data: Optional[Dict[str, Any]]) -> tuple[str, 
     """Return (lead_first, greeting) preferring person first name, then company team, else 'there'."""
     data = lead_data or {}
     raw_name = ""
-    for key in ("name", "contact_name", "first_name", "contact_person", "contact_decision_maker", "decision_maker"):
+    person_keys = (
+        "name",
+        "contact_name",
+        "first_name",
+        "contact_person",
+        "contact_decision_maker",
+        "decision_maker",
+        "decision_maker_ceo_md_founder",
+        "ceo_name",
+        "founder_name",
+        "owner_name",
+        "director_name",
+    )
+    for key in person_keys:
         candidate = extract_person_name(data.get(key))
         if candidate:
             raw_name = candidate
             break
+
+    if not raw_name:
+        for key, val in data.items():
+            kl = str(key).lower()
+            if "decision_maker" in kl or "contact_person" in kl:
+                candidate = extract_person_name(val)
+                if candidate:
+                    raw_name = candidate
+                    break
 
     if raw_name:
         tokens = raw_name.split()
@@ -230,7 +261,8 @@ def build_recipient_greeting(lead_data: Optional[Dict[str, Any]]) -> tuple[str, 
         if clean_company:
             return "there", f"Hi {clean_company} team,"
 
-    return "there", "Hi there,"
+
+    return "team", "Hi team,"
 
 
 def _split_sender_name(full_name: str) -> tuple:
@@ -262,7 +294,8 @@ F7. Anti-spam: NEVER use ALL-CAPS words, excessive exclamation marks, deceptive 
 F8. Natural personalisation: Every email must reference at least one specific, concrete detail about the lead's company (from their website, CRM data, or context) and use their real name when known. Generic or placeholder text is unacceptable.
 F9. Length: 3-5 short paragraphs maximum. Each paragraph 1-3 sentences. Concise always wins.
 F10. Never start the body with your company name or who you are. Lead with VALUE or RELEVANCE to the recipient.
-F11. Links & URLs: When including a link, ONLY use genuine HTTPS company domain links (`https://...`). NEVER use URL shorteners (bit.ly, tinyurl.com, t.co, etc.), plain `http://` links, or misleading anchor text.""".strip()
+F11. Links & URLs: When including a link, ONLY use genuine HTTPS company domain links (`https://...`). NEVER use URL shorteners (bit.ly, tinyurl.com, t.co, etc.), plain `http://` links, or misleading anchor text.
+F12. Dates & Years: NEVER mention outdated years like 2023 or 2024. Write timeless phrasing or use only verified dates from data.""".strip()
 
 
 
@@ -275,6 +308,111 @@ class ChatResult:
     total_tokens: int = 0
     model: str = ""
     latency_ms: int = 0
+
+def _format_website_audit_section(website_audit: Optional[Dict[str, Any]], our_company: str) -> str:
+    """Format two-path website audit guidance shared by template & free-form prompts."""
+    if not website_audit or not isinstance(website_audit, dict):
+        return ""
+
+    status = str(website_audit.get("quality_status") or "").strip().lower()
+    score = website_audit.get("score", "")
+    perf_score = website_audit.get("performance_score")
+    load_ms = website_audit.get("load_ms")
+    url = website_audit.get("url", "")
+    reachable = website_audit.get("reachable", True)
+    issues = website_audit.get("issues_found") or []
+    design_issues = website_audit.get("design_issues") or []
+    speed_summary = str(website_audit.get("speed_summary") or "").strip()
+    page_matches = website_audit.get("page_matches") or []
+    improvements = website_audit.get("suggested_improvements") or []
+    needs = website_audit.get("identified_needs") or []
+    biz_summary = website_audit.get("business_summary") or ""
+    angle = website_audit.get("outreach_angle") or ""
+    brand = our_company or "our company"
+    current_year = datetime.now(timezone.utc).year
+
+    has_matches = bool(page_matches)
+    match_hint = (
+        f"lead directly with {brand}'s exact matched product/service/past-project from Matched Pages to Our Offerings below (e.g. reference past projects like Prani or products like Autonest when matched)"
+        if has_matches
+        else f"lead with {brand}'s most relevant services, products, or engineering capabilities from COMPANY SOUL tailored to what this lead builds/sells"
+    )
+
+    if status == "needs_improvement" and (not url or not reachable):
+        branch_directive = (
+            f"BRANCH A — WEBSITE MISSING OR UNREACHABLE (overall: {score}/100): "
+            f"No working standalone website was found for this lead. Focus 80% on {match_hint} and what digital/software capabilities {brand} can build for them, "
+            f"and 20% on launching a modern, mobile-ready online presence with clear lead capture. Do NOT invent speed metrics."
+        )
+    elif status == "needs_improvement":
+        load_note = (
+            f" Measured page load time is {round(float(load_ms) / 1000, 1)}s (use ONLY as a brief 10% supporting detail—never the main topic)."
+            if load_ms and float(load_ms) >= 2500
+            else ""
+        )
+        branch_directive = (
+            f"BRANCH A — WEIGHTED OUTREACH BALANCE (70% Services/Products Match | 20% Design & UX | 10% Load Speed) "
+            f"(overall: {score}/100, perf: {perf_score if perf_score is not None else 'N/A'}/100):{load_note} "
+            f"Structure the email with this exact proportion: "
+            f"(1) 70% MAIN FOCUS — {match_hint} and clearly explain what {brand} can deliver for their business/pages; "
+            f"(2) 20% DESIGN & UX — call out 1-2 specific UI/UX, layout, mobile, CTA, navigation, or HTTPS design flaws from Design & UX Flaws / Verified Website Issues below; "
+            f"(3) 10% LOAD SPEED — add at most ONE short supporting clause noting page load speed (do NOT write a whole paragraph about speed or make speed the subject line)."
+        )
+    else:
+        branch_directive = (
+            f"BRANCH B — WEBSITE IS GOOD / UP TO THE MARK (overall: {score}/100, perf: {perf_score if perf_score is not None else 'N/A'}/100): "
+            f"Their website is already solid—do NOT criticize their design or speed. Focus 85%+ on pitching {brand}'s matching services, products, or past work from Matched Pages / COMPANY SOUL for their business and operational growth goals."
+        )
+
+    perf_line = ""
+    if perf_score is not None or load_ms:
+        perf_bits = []
+        if perf_score is not None:
+            perf_bits.append(f"Performance: {perf_score}/100")
+        if load_ms:
+            perf_bits.append(f"Load: {round(float(load_ms) / 1000, 1)}s ({load_ms}ms)")
+        perf_line = f"- Performance Telemetry: {' | '.join(perf_bits)}"
+
+    lines = [
+        "\n═══ LEAD WEBSITE AUDIT & OUTREACH STRATEGY ═══",
+        f"- Current Year: {current_year}",
+        f"- Analyzed URL: {url or 'N/A'}",
+        f"- Website Status: {status or 'unknown'} ({score}/100)",
+    ]
+    if perf_line:
+        lines.append(perf_line)
+    if biz_summary:
+        lines.append(f"- What They Do: {biz_summary}")
+    if page_matches:
+        match_strs = []
+        for m in page_matches[:3]:
+            if isinstance(m, dict) and m.get("our_offering"):
+                cat = m.get("our_category") or "offering"
+                topic = m.get("lead_topic") or m.get("lead_page_url") or "website"
+                reason = m.get("pitch_reason") or ""
+                url_hint = f" [ref: {m['our_url']}]" if m.get("our_url") else ""
+                match_strs.append(
+                    f"Their page '{topic}' -> Our {cat}: {m['our_offering']}{url_hint}"
+                    + (f" ({reason})" if reason else "")
+                )
+        if match_strs:
+            lines.append(f"- Matched Pages to Our Offerings (70% MAIN PITCH): {' || '.join(match_strs)}")
+    if design_issues:
+        lines.append(f"- Design & UX Flaws (20% FOCUS): {'; '.join(str(x) for x in design_issues[:4])}")
+    if speed_summary or (load_ms and float(load_ms) >= 2500):
+        sp_txt = speed_summary or f"{round(float(load_ms) / 1000, 1)}s load time"
+        lines.append(f"- Load Speed Note (10% BRIEF CLAUSE ONLY): {sp_txt}")
+    if issues:
+        lines.append(f"- Verified Website Issues: {'; '.join(str(x) for x in issues[:4])}")
+    if improvements:
+        lines.append(f"- Suggested Improvements: {'; '.join(str(x) for x in improvements[:3])}")
+    if needs:
+        lines.append(f"- Identified Business Needs: {'; '.join(str(x) for x in needs[:4])}")
+    if angle:
+        lines.append(f"- Winning Angle: {angle}")
+    lines.append(f"- REQUIRED APPROACH: {branch_directive}\n")
+    return "\n".join(lines)
+
 
 class BedrockAIProvider:
     """Client for AWS Bedrock via OpenAI-compatible API."""
@@ -451,6 +589,7 @@ Reply with ONLY a single integer (e.g. 1, 2, 3). No explanation."""
         sender_title: str = "Outreach Specialist",
         template_subject: str = "",
         template_body: str = "",
+        website_audit: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Generate a personalized outreach email.
         If template_subject/template_body are given, fill {[ai:...]} blocks inline.
@@ -466,6 +605,7 @@ Reply with ONLY a single integer (e.g. 1, 2, 3). No explanation."""
                 custom_prompt=custom_prompt,
                 body_instruction=body_instruction,
                 prior_emails=prior_emails,
+                website_audit=website_audit,
             )
         # ── Free-form generation (no template) ───────────────────────────────
         thread_section = ""
@@ -504,12 +644,13 @@ Reference prior emails naturally. If prior emails were sent with no reply, ackno
 {json.dumps({k: v for k, v in lead_summary.items() if not k.startswith('_') and k not in ('crucial_pages', 'pages_analyzed')}, indent=2, default=str)}
 """
 
-        # Extract lead first name for greeting rule
-        lead_name = lead_data.get("name") or lead_data.get("contact_name") or ""
-        first_name = lead_name.split()[0] if lead_name.strip() else "there"
+        # Extract recipient greeting (person first name -> company team -> there)
+        lead_first, computed_greeting = build_recipient_greeting(lead_data)
 
-        # Sender & company for signature
-        company_name = soul.get("company_name") or soul.get("project_name") or ""
+        # Sender & company for signature (avoid duplicating company when sender_name matches)
+        company_name = (sender_company or soul.get("company_name") or "").strip()
+        signature_block = "\n    ".join(_build_signature_lines(sender_name, company_name))
+        audit_section = _format_website_audit_section(website_audit, company_name)
 
         # Resolve company URLs for dynamic link placement in free-form generation
         company_urls = soul.get("company_urls") or {}
@@ -553,8 +694,8 @@ Reference prior emails naturally. If prior emails were sent with no reply, ackno
 {json.dumps({k: v for k, v in lead_data.items() if not k.startswith('_')}, indent=2, default=str)}
 {summary_section}
 ═══ LEAD'S WEBSITE CONTENT (key pages) ═══
-{website_content[:8000] if website_content else 'No website content available.'}
-{thread_section}{activity_section}{pipeline_section}
+{website_content[:12000] if website_content else 'No website content available.'}
+{audit_section}{thread_section}{activity_section}{pipeline_section}
 ═══ EMAIL PARAMETERS ═══
 - Type: {email_type.replace('_', ' ')}
 - Tone: {tone}
@@ -570,11 +711,9 @@ Reference prior emails naturally. If prior emails were sent with no reply, ackno
 6. Match the requested tone: {tone}
 7. If this is a follow-up, DO NOT re-introduce yourself from scratch
 8. Personalisation must feel natural, never forced or obvious
-9. ALWAYS open the email body with a personalised greeting on its own line: "Hi {first_name},"
+9. ALWAYS open the email body with a personalised greeting on its own line: "{computed_greeting}"
 10. ALWAYS close with a signature block in this exact format:
-    Best,
-    {sender_name}
-    {company_name}
+    {signature_block}
 11. NEVER output placeholder brackets, empty template fields, or placeholder text (like [Your Name], [Principal's Name], [First Name], or [Insert Date]). If a piece of information is missing, write the email naturally and conversationally without it.
 12. DO NOT link to the lead's website or random third-party domains. When linking in the email, only use our verified company link ({primary_url}).
 
@@ -591,7 +730,22 @@ Return ONLY a valid JSON object with no surrounding text or markdown:
 }}"""
 
         result = await self.chat_with_usage([{"role": "user", "content": prompt}], temperature=0.6, max_tokens=3000)
-        return self._parse_json(result.text)
+        parsed = self._parse_json(result.text)
+        if isinstance(parsed, dict) and parsed.get("body"):
+            body_txt = str(parsed["body"]).strip()
+            if computed_greeting != "Hi there,":
+                body_txt = re.sub(r"^(?:hi|hello|dear)\s+there[,!]?\s*\n+", f"{computed_greeting}\n\n", body_txt, count=1, flags=re.IGNORECASE)
+            body_txt = _post_process_body(
+                body=body_txt,
+                lead_first_name=lead_first,
+                sender_first_name=sender_name,
+                sender_company=company_name,
+                greeting_line=computed_greeting,
+            )
+            parsed["body"] = _scrub_artifacts(body_txt)
+            if parsed.get("subject"):
+                parsed["subject"] = _sanitize_subject(_scrub_artifacts(str(parsed["subject"])))
+        return parsed
 
     # ── Template-aware generation ─────────────────────────────────────────────
     async def _generate_from_template(
@@ -604,6 +758,7 @@ Return ONLY a valid JSON object with no surrounding text or markdown:
         custom_prompt: str = "",
         body_instruction: str = "",
         prior_emails: Optional[List[Dict]] = None,
+        website_audit: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Fill {[ai: desc || instr1 | instr2]} blocks in the template scaffold.
 
@@ -654,7 +809,8 @@ Return ONLY a valid JSON object with no surrounding text or markdown:
         block_specs_text = '\n\n'.join(block_specs_lines)
 
         # Context helpers
-        company_name = soul.get("company_name") or soul.get("project_name") or ""
+        company_name = (sender_company or soul.get("company_name") or "").strip()
+        audit_section = _format_website_audit_section(website_audit, company_name)
 
         summary_section = ""
         if lead_summary:
@@ -707,8 +863,8 @@ Return ONLY a valid JSON object with no surrounding text or markdown:
 {json.dumps({k: v for k, v in lead_data.items() if not k.startswith('_')}, indent=2, default=str)}
 {summary_section}
 ═══ LEAD WEBSITE ═══
-{website_content[:5000] if website_content else 'Not available.'}
-{thread_section}
+{website_content[:12000] if website_content else 'Not available.'}
+{audit_section}{thread_section}
 ═══ EMAIL PARAMETERS ═══
 - Tone: {tone}
 - Email type: {email_type}
@@ -738,10 +894,11 @@ CRITICAL SCOPING RULE: Each placeholder below has its own rules. These rules are
 5. If this is a follow-up (email type: {email_type}), do NOT repeat angles already used in prior emails.
 6. Subject line placeholder (if any): make it specific to this lead, under 60 chars, curiosity-driving, and NEVER start cold outreach with fake "Re:"/"Fwd:" or promotional spam words.
 7. CTA block (if any): ONE question only, low-friction, specific — e.g. "Would a 15-minute walkthrough make sense this week?"
-8. NEVER write any sign-offs, greetings, "Best,", sender names, or company names in the content blocks. The scaffold template handles these — you must not duplicate them.
-9. NEVER start a block with "I" or "We" — lead with the recipient's context or pain point.
+8. NEVER repeat the opening greeting or write closing sign-offs ("Best,", "Best regards,") inside content blocks — the scaffold template handles the greeting and closing signature.
+9. Write in a natural human voice that follows each placeholder block's instruction (including a brief sender/company intro if that block requests one).
 10. Apply the GLOBAL BODY INSTRUCTION (if given above) as an overarching tone/style guide for all blocks combined.
-11. ONLY cite numbers, ratings, review counts, and capabilities explicitly present in LEAD CRM DATA, COMPANY SOUL, or instructions — NEVER invent fake statistics (such as "40% more") or alter numbers.
+11. ONLY cite numbers, ratings, review counts, and capabilities explicitly present in LEAD CRM DATA, WEBSITE AUDIT, COMPANY SOUL, or instructions — NEVER invent fake statistics (such as "40% more") or alter numbers.
+12. WEBSITE AUDIT & 70/20/10 BALANCE: Treat LEAD WEBSITE AUDIT & OUTREACH STRATEGY strictly as weighted copy priorities — give ~70% of the email to {company_name or 'our team'}'s matched services, products, or past projects/case studies (matching the lead's specific pages from Matched Pages to Our Offerings / COMPANY SOUL catalog_items), ~20% to concrete Design/UX/conversion flaws found on their website, and at most ~10% (one brief clause) to load speed when slow. Never make load speed the whole email.
 
 {_FORMATTING_RULES}
 
@@ -776,11 +933,24 @@ Nothing else. No explanation, no JSON, no markdown outside of **bold** for empha
             final_body = final_body.replace(b['placeholder'], generated, 1)
 
         # Safety-net post-processing: ensure greeting and sign-off are present
+        if computed_greeting != "Hi there,":
+            final_body = re.sub(
+                r"^(?:hi|hello|dear)\s+there[,!]?\s*\n+",
+                f"{computed_greeting}\n\n",
+                final_body.lstrip(),
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        sender_signoff_name = (
+            sender_name
+            if company_name and sender_name.strip().lower() == company_name.lower()
+            else sender_first
+        )
         final_body = _post_process_body(
             body=final_body,
             lead_first_name=lead_first,
-            sender_first_name=sender_first,
-            sender_company=sender_company,
+            sender_first_name=sender_signoff_name,
+            sender_company=company_name,
             greeting_line=computed_greeting,
         )
 

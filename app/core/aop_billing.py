@@ -58,7 +58,8 @@ def auto_bill_ai_tokens(ai_function: str):
                 if not client_id:
                     logger.warning(f"[AOP TRACE] WARNING: No client_id found! Cannot bill for {ai_function} even if tokens exist.")
 
-                if unbilled and client_id:
+                from app.config import settings
+                if unbilled and client_id and not getattr(settings, "STANDALONE_MODE", True):
                     total_in = sum(u.input_tokens for u in unbilled)
                     total_out = sum(u.output_tokens for u in unbilled)
                     total_latency = sum(u.latency_ms for u in unbilled)

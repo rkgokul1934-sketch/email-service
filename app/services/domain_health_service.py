@@ -251,8 +251,60 @@ class DomainHealthService:
             cls.check_dnsbl_blacklists(domain, sender.smtp_host or ""),
         )
 
-        # Aggregate 24h delivery stats
+        # Protect already-verified domains from transient local DNS resolver failures
+        all_dns_failed = (
+            dns_res["spf_status"] != "pass"
+            and dns_res["dkim_status"] != "pass"
+            and dns_res["dmarc_status"] != "pass"
+            and not dns_res["mx_found"]
+        )
+        prev_records = sender.dns_records if isinstance(sender.dns_records, dict) else {}
+        was_verified = bool(sender.is_verified) or bool(
+            (prev_records.get("spf") or {}).get("found")
+            or (prev_records.get("mx") or {}).get("found")
+        )
+        if all_dns_failed and was_verified:
+            await asyncio.sleep(1.0)
+            retry_dns = await cls.check_dns_records(domain)
+            retry_all_failed = (
+                retry_dns["spf_status"] != "pass"
+                and retry_dns["dkim_status"] != "pass"
+                and retry_dns["dmarc_status"] != "pass"
+                and not retry_dns["mx_found"]
+            )
+            if not retry_all_failed:
+                dns_res = retry_dns
+            else:
+                logger.warning(
+                    f"Transient DNS all-fail for previously verified domain '{domain}' — preserving last verified DNS state"
+                )
+                prev_spf = prev_records.get("spf") or {}
+                prev_dkim = prev_records.get("dkim") or {}
+                prev_dmarc = prev_records.get("dmarc") or {}
+                prev_mx = prev_records.get("mx") or {}
+                dns_res = {
+                    "domain": domain,
+                    "records": prev_records,
+                    "spf_status": "pass" if prev_spf.get("found") else "fail",
+                    "dkim_status": "pass" if prev_dkim.get("found") else "missing",
+                    "dmarc_status": "pass" if prev_dmarc.get("found") else "fail",
+                    "dmarc_policy": prev_dmarc.get("policy"),
+                    "mx_found": bool(prev_mx.get("found")),
+                }
+
+        # Aggregate 24h delivery stats (respecting breach_reset_at after sender reactivation)
         window_start = datetime.now(timezone.utc) - timedelta(hours=24)
+        stats_dict = sender.stats if isinstance(sender.stats, dict) else {}
+        reset_str = stats_dict.get("breach_reset_at")
+        if reset_str:
+            try:
+                reset_dt = datetime.fromisoformat(str(reset_str).replace("Z", "+00:00"))
+                if reset_dt.tzinfo is None:
+                    reset_dt = reset_dt.replace(tzinfo=timezone.utc)
+                if reset_dt > window_start:
+                    window_start = reset_dt
+            except Exception:
+                pass
         total_sent = (await db.execute(
             select(func.count()).where(
                 EmailSendJob.sender_id == sender.id,

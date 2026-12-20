@@ -48,13 +48,14 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Email send worker start failed: {e}")
 
-    # Auto-start billing sweeper service
-    try:
-        from app.services.billing_sweeper_service import BillingSweeperService
-        await BillingSweeperService.start()
-        logger.info("Billing sweeper service auto-started")
-    except Exception as e:
-        logger.warning(f"Billing sweeper start failed: {e}")
+    # Auto-start billing sweeper only when integrated with external Core API
+    if not settings.STANDALONE_MODE and settings.GTMR_API_URL:
+        try:
+            from app.services.billing_sweeper_service import BillingSweeperService
+            await BillingSweeperService.start()
+            logger.info("Billing sweeper service auto-started")
+        except Exception as e:
+            logger.warning(f"Billing sweeper start failed: {e}")
 
     # Auto-start autonomous warmup service (P2P Synthetic Pool + IMAP Rescue)
     try:
@@ -137,7 +138,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
-    description="GTMR Email Microservice — Generation, Sending, Tracking & Queue",
+    description="Standalone Email Outreach Service — Generation, Sending, Tracking & Queue",
     docs_url="/docs",
     lifespan=lifespan,
 )
@@ -164,6 +165,7 @@ from app.api.approve_queue import router as approve_queue_router
 from app.api.templates import router as templates_router
 from app.api.documents import router as documents_router
 from app.api.tracking import router as tracking_router
+from app.api.soul import router as soul_router
 
 from fastapi import APIRouter
 api_router = APIRouter(prefix="/api/v1/email-service")
@@ -179,6 +181,7 @@ api_router.include_router(approve_queue_router)
 api_router.include_router(templates_router)
 api_router.include_router(documents_router)
 api_router.include_router(tracking_router)
+api_router.include_router(soul_router)
 
 app.include_router(api_router)
 app.include_router(tracking_router)

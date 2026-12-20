@@ -909,11 +909,15 @@ class EmailSenderService:
                 msg.attach(MIMEText(html_body, "html"))
 
             msg["Subject"] = subject
-            msg["From"] = f"{sender.display_name or 'GTMR'} <{sender.email}>"
+            sender_display = (
+                sender.display_name
+                or (sender.email.split("@")[0] if sender.email and "@" in sender.email else "Sender")
+            )
+            msg["From"] = f"{sender_display} <{sender.email}>"
             msg["To"] = recipient_email
             sender_domain = (
                 getattr(sender, "domain", None)
-                or (sender.email.split("@")[1] if sender.email and "@" in sender.email else "gtmer.ai")
+                or (sender.email.split("@")[1] if sender.email and "@" in sender.email else "localhost.localdomain")
             )
             if not msg.get("Message-ID"):
                 msg["Message-ID"] = f"<{uuid.uuid4()}@{sender_domain}>"
@@ -2011,8 +2015,8 @@ class EmailSenderService:
                     await cls._log(record_id_short, True, f"Sent to {job.recipient_email}", client_id=str(job.client_id), project_id=str(draft.project_id))
                     logger.info(f"✅ Email sent: {str(job.id)[:8]} → {job.recipient_email}")
 
-                    # Sync status back to main API (gtmr_db) unless standalone draft
-                    if not (isinstance(draft.context_snapshot, dict) and draft.context_snapshot.get("standalone")):
+                    # Sync status back to external API only if not standalone
+                    if not getattr(settings, "STANDALONE_MODE", True) and settings.GTMR_API_URL and not (isinstance(draft.context_snapshot, dict) and draft.context_snapshot.get("standalone")):
                         try:
                             token = await gtmr_client.get_service_token(str(job.client_id))
                             if token:
@@ -2092,25 +2096,26 @@ class EmailSenderService:
                         await db.commit()
                         await cls._log(record_id_short, False, f"Bounced: {job.recipient_email}", client_id=str(job.client_id), project_id=str(draft.project_id))
 
-                        # Sync bounce status back to main API (gtmr_db)
-                        try:
-                            token = await gtmr_client.get_service_token(str(job.client_id))
-                            if token:
-                                async with httpx.AsyncClient(timeout=10.0) as http:
-                                    cb_resp = await http.patch(
-                                        f"{settings.GTMR_API_URL}/projects/{draft.project_id}"
-                                        f"/records/{job.record_id}"
-                                        f"/emails/{draft.id}/status",
-                                        json={"status": "bounced"},
-                                        headers={"Authorization": f"Bearer {token}",
-                                                 "Content-Type": "application/json"},
-                                    )
-                                    if cb_resp.status_code == 200:
-                                        logger.info(f"✅ Bounce synced to main API: draft {str(draft.id)[:8]}")
-                                    else:
-                                        logger.warning(f"Bounce sync returned {cb_resp.status_code}: {cb_resp.text[:200]}")
-                        except Exception as cb_err:
-                            logger.warning(f"Bounce callback failed (non-fatal): {cb_err}")
+                        # Sync bounce status back to external API only if not standalone
+                        if not getattr(settings, "STANDALONE_MODE", True) and settings.GTMR_API_URL and not (isinstance(draft.context_snapshot, dict) and draft.context_snapshot.get("standalone")):
+                            try:
+                                token = await gtmr_client.get_service_token(str(job.client_id))
+                                if token:
+                                    async with httpx.AsyncClient(timeout=10.0) as http:
+                                        cb_resp = await http.patch(
+                                            f"{settings.GTMR_API_URL}/projects/{draft.project_id}"
+                                            f"/records/{job.record_id}"
+                                            f"/emails/{draft.id}/status",
+                                            json={"status": "bounced"},
+                                            headers={"Authorization": f"Bearer {token}",
+                                                     "Content-Type": "application/json"},
+                                        )
+                                        if cb_resp.status_code == 200:
+                                            logger.info(f"✅ Bounce synced to main API: draft {str(draft.id)[:8]}")
+                                        else:
+                                            logger.warning(f"Bounce sync returned {cb_resp.status_code}: {cb_resp.text[:200]}")
+                            except Exception as cb_err:
+                                logger.warning(f"Bounce callback failed (non-fatal): {cb_err}")
 
                     elif code in TRANSIENT_CODES:
                         # Transient error → retry
@@ -2180,66 +2185,54 @@ class EmailSenderService:
     # ─── Stats & Log ─────────────────────────────────
 
     @classmethod
-    async def get_stats(cls, project_id: str = "") -> dict:
+    async def get_stats(cls, project_id: str = "", client_id: str = "") -> dict:
         r = await cls.get_redis()
         stats = await r.hgetall(SEND_STATS_KEY)
 
-        async with AsyncSessionFactory() as db:
-            if project_id:
-                # Project-scoped: join through EmailDraft to filter by project
-                from sqlalchemy import join
-                j = EmailSendJob.__table__.join(
-                    EmailDraft.__table__,
-                    EmailSendJob.email_draft_id == EmailDraft.id
-                )
-                queued = (await db.execute(
-                    select(func.count()).select_from(j).where(
-                        and_(EmailSendJob.status.in_(["queued", "retry"]), EmailDraft.project_id == project_id)
-                    )
-                )).scalar() or 0
-                sending = (await db.execute(
-                    select(func.count()).select_from(j).where(
-                        and_(EmailSendJob.status == "sending", EmailDraft.project_id == project_id)
-                    )
-                )).scalar() or 0
-                db_sent = (await db.execute(
-                    select(func.count()).select_from(j).where(
-                        and_(EmailSendJob.status == "sent", EmailDraft.project_id == project_id)
-                    )
-                )).scalar() or 0
-                db_failed = (await db.execute(
-                    select(func.count()).select_from(j).where(
-                        and_(EmailSendJob.status == "failed", EmailDraft.project_id == project_id)
-                    )
-                )).scalar() or 0
-            else:
-                queued = (await db.execute(
-                    select(func.count()).where(EmailSendJob.status.in_(["queued", "retry"]))
-                )).scalar() or 0
-                sending = (await db.execute(
-                    select(func.count()).where(EmailSendJob.status == "sending")
-                )).scalar() or 0
-                db_sent = (await db.execute(
-                    select(func.count()).where(EmailSendJob.status == "sent")
-                )).scalar() or 0
-                db_failed = (await db.execute(
-                    select(func.count()).where(EmailSendJob.status == "failed")
-                )).scalar() or 0
+        filters = []
+        for field, raw_val in ((EmailSendJob.client_id, client_id), (EmailSendJob.project_id, project_id)):
+            if not raw_val:
+                continue
+            try:
+                filters.append(field == uuid.UUID(raw_val))
+            except ValueError:
+                return {
+                    "queue_size": 0,
+                    "sending": 0,
+                    "total_sent": 0,
+                    "total_failed": 0,
+                    "worker_running": cls._running,
+                    "last_scan": stats.get("last_scan"),
+                }
 
+        async with AsyncSessionFactory() as db:
+            async def _count(status_cond):
+                return (
+                    await db.execute(select(func.count()).where(and_(status_cond, *filters)))
+                ).scalar() or 0
+
+            queued = await _count(EmailSendJob.status.in_(["queued", "retry"]))
+            sending = await _count(EmailSendJob.status == "sending")
+            db_sent = await _count(EmailSendJob.status == "sent")
+            db_failed = await _count(EmailSendJob.status == "failed")
+
+        scoped = bool(project_id or client_id)
         return {
             "queue_size": queued,
             "sending": sending,
-            "total_sent": max(int(stats.get("total_sent", 0)), db_sent) if not project_id else db_sent,
-            "total_failed": max(int(stats.get("total_failed", 0)), db_failed) if not project_id else db_failed,
+            "total_sent": db_sent if scoped else max(int(stats.get("total_sent", 0)), db_sent),
+            "total_failed": db_failed if scoped else max(int(stats.get("total_failed", 0)), db_failed),
             "worker_running": cls._running,
             "last_scan": stats.get("last_scan"),
         }
 
     @classmethod
-    async def get_log(cls, limit: int = 50, project_id: str = "") -> list:
+    async def get_log(cls, limit: int = 50, project_id: str = "", client_id: str = "") -> list:
         r = await cls.get_redis()
         entries = await r.lrange(SEND_LOG_KEY, 0, MAX_LOG_ENTRIES - 1)
         parsed = [json.loads(e) for e in entries]
+        if client_id:
+            parsed = [e for e in parsed if e.get("client_id") == client_id]
         if project_id:
             parsed = [e for e in parsed if e.get("project_id") == project_id]
         return parsed[:limit]

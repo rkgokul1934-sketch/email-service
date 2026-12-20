@@ -254,16 +254,69 @@ export async function renderEmails(container) {
     }
   }
 
+  function _extractReadableEmailText(draft) {
+    const snapOrig = draft?.context_snapshot?.original_body;
+    if (typeof snapOrig === "string" && snapOrig.trim()) return snapOrig.trim();
+    const raw = String(draft?.body || "");
+    if (!/<(?:!doctype|html|body|p|div|br)\b/i.test(raw)) return raw;
+    try {
+      const doc = new DOMParser().parseFromString(raw, "text/html");
+      doc.querySelectorAll('img[src*="/t/o/"], img[width="1"][height="1"], script, style').forEach((el) => el.remove());
+      doc.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+      const blocks = Array.from(doc.querySelectorAll("p, li, div")).filter(
+        (el) => !el.querySelector("p, div")
+      );
+      if (blocks.length) {
+        return blocks
+          .map((el) => (el.textContent || "").trim())
+          .filter(Boolean)
+          .join("\n\n");
+      }
+      return (doc.body?.textContent || raw).replace(/\n{3,}/g, "\n\n").trim();
+    } catch {
+      return raw;
+    }
+  }
+
   function openDraftModal(draft) {
+    const readableBody = _extractReadableEmailText(draft);
+    const isSentOrHtml = draft.status === "sent" || /<(?:!doctype|html|body|p|div|br)\b/i.test(draft.body || "");
+    const tid = draft.tracking_id || draft.context_snapshot?.tracking_id || draft.ai_metadata?.tracking_id || "";
+    const usesLocalhostPixel =
+      String(draft.body || "").includes("localhost") ||
+      String(draft.tracking_pixel_base_url || "").includes("localhost");
+
     const wrap = document.createElement("div");
     wrap.innerHTML = `
-      <div class="form-group" style="margin-bottom:10px">
-        <label>Subject</label>
-        <input id="md-subj" type="text" value="${esc(draft.subject)}" />
+      <div class="actions-row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+        <div class="actions-row" style="gap:6px">
+          <span class="badge">👁 ${draft.opens ?? 0} Opens</span>
+          <span class="badge">🖱 ${draft.clicks ?? 0} Clicks</span>
+          <span class="badge">⚠ ${draft.bounces ?? 0} Bounces</span>
+          ${tid ? `<span class="stat-sub">Track ID: ${esc(String(tid).slice(0, 8))}…</span>` : ""}
+        </div>
+        <button id="md-toggle-view" type="button" class="btn btn-xs">${isSentOrHtml ? "✎ Edit Text" : "👁 Preview Email"}</button>
       </div>
-      <div class="form-group" style="margin-bottom:10px">
-        <label>Body</label>
-        <textarea id="md-body" rows="10">${esc(draft.body)}</textarea>
+      ${
+        usesLocalhostPixel
+          ? `<div class="callout callout-warning" style="margin-bottom:10px;font-size:12px">Tracking pixel points to <code>localhost:8001</code>. Gmail's image proxy cannot reach your local PC, so real opens/clicks stay 0 until <code>BASE_URL</code> uses a public HTTPS domain or tunnel (or simulate events in <strong>Tracking Tester</strong>).</div>`
+          : ""
+      }
+      <div id="md-preview-pane" style="display:${isSentOrHtml ? "block" : "none"};margin-bottom:12px">
+        <div class="email-preview-box">
+          <div class="email-preview-subject">Subject: ${esc(draft.subject || "(no subject)")}</div>
+          <div class="email-preview-body" id="md-preview-body">${esc(readableBody)}</div>
+        </div>
+      </div>
+      <div id="md-edit-pane" style="display:${isSentOrHtml ? "none" : "block"}">
+        <div class="form-group" style="margin-bottom:10px">
+          <label>Subject</label>
+          <input id="md-subj" type="text" value="${esc(draft.subject)}" />
+        </div>
+        <div class="form-group" style="margin-bottom:10px">
+          <label>Body</label>
+          <textarea id="md-body" rows="10">${esc(readableBody)}</textarea>
+        </div>
       </div>
       <div class="actions-row" style="margin-bottom:12px">
         <button id="md-save" class="btn btn-primary btn-sm">Save Edit</button>
@@ -279,6 +332,25 @@ export async function renderEmails(container) {
       </div>
     `;
     openModal(`Draft ${String(draft.id).slice(0, 8)} (${draft.status})`, wrap);
+
+    const previewPane = wrap.querySelector("#md-preview-pane");
+    const editPane = wrap.querySelector("#md-edit-pane");
+    const toggleBtn = wrap.querySelector("#md-toggle-view");
+    toggleBtn.onclick = () => {
+      const showingPreview = previewPane.style.display !== "none";
+      if (showingPreview) {
+        previewPane.style.display = "none";
+        editPane.style.display = "block";
+        toggleBtn.textContent = "👁 Preview Email";
+      } else {
+        wrap.querySelector(".email-preview-subject").textContent =
+          `Subject: ${wrap.querySelector("#md-subj").value || "(no subject)"}`;
+        wrap.querySelector("#md-preview-body").textContent = wrap.querySelector("#md-body").value;
+        editPane.style.display = "none";
+        previewPane.style.display = "block";
+        toggleBtn.textContent = "✎ Edit Text";
+      }
+    };
 
     wrap.querySelector("#md-save").onclick = async () => {
       try {

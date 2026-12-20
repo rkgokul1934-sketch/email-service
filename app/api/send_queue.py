@@ -47,7 +47,10 @@ async def send_stats(
     project_id: Optional[str] = Query(None, description="Filter stats by project"),
     user: ServiceUser = Depends(get_current_user),
 ):
-    return await EmailSenderService.get_stats(project_id=project_id or "")
+    return await EmailSenderService.get_stats(
+        project_id=project_id or "",
+        client_id=str(user.client_id),
+    )
 
 
 @router.get("/log")
@@ -56,8 +59,45 @@ async def send_log(
     project_id: Optional[str] = Query(None, description="Filter log by project"),
     user: ServiceUser = Depends(get_current_user),
 ):
-    entries = await EmailSenderService.get_log(limit=min(limit, 200), project_id=project_id or "")
+    entries = await EmailSenderService.get_log(
+        limit=min(limit, 200),
+        project_id=project_id or "",
+        client_id=str(user.client_id),
+    )
     return {"log": entries, "total": len(entries)}
+
+
+async def _get_client_active_senders(
+    db,
+    client_id: _uuid.UUID,
+    project_id: Optional[str],
+) -> list[SenderIdentity]:
+    """Return active senders belonging to client_id, optionally scoped to project_id."""
+    if project_id:
+        try:
+            pid = _uuid.UUID(project_id)
+            from app.models.campaign_sender import CampaignSender
+            q = select(SenderIdentity).join(
+                CampaignSender, SenderIdentity.id == CampaignSender.sender_id
+            ).where(
+                CampaignSender.project_id == pid,
+                SenderIdentity.client_id == client_id,
+                SenderIdentity.is_active == True,
+            )
+            return (await db.execute(q)).scalars().all()
+        except ValueError:
+            pass
+    q = select(SenderIdentity).where(
+        SenderIdentity.client_id == client_id,
+        SenderIdentity.is_active == True,
+    )
+    return (await db.execute(q)).scalars().all()
+
+
+def _assert_client_access(user: ServiceUser, client_id: str) -> None:
+    """Ensure the authenticated user owns the target client_id."""
+    if str(user.client_id) != str(client_id):
+        raise HTTPException(403, "Forbidden: cannot access another account's send queue")
 
 
 @router.get("/jobs")
@@ -67,10 +107,10 @@ async def list_jobs(
     limit: int = Query(50, le=200),
     user: ServiceUser = Depends(get_current_user),
 ):
-    """List send jobs filtered by status and/or project."""
+    """List send jobs filtered by status and/or project for the current account."""
     async with AsyncSessionFactory() as db:
-        q = select(EmailSendJob)
-        filters = []
+        from sqlalchemy import and_
+        filters = [EmailSendJob.client_id == user.client_id]
         if status:
             # "queued" includes retry
             if status == "queued":
@@ -78,11 +118,16 @@ async def list_jobs(
             else:
                 filters.append(EmailSendJob.status == status)
         if project_id:
-            filters.append(EmailSendJob.project_id == project_id)
-        if filters:
-            from sqlalchemy import and_
-            q = q.where(and_(*filters))
-        q = q.order_by(EmailSendJob.created_at.desc()).limit(limit)
+            try:
+                filters.append(EmailSendJob.project_id == _uuid.UUID(project_id))
+            except ValueError:
+                raise HTTPException(400, "Invalid project ID format")
+        q = (
+            select(EmailSendJob)
+            .where(and_(*filters))
+            .order_by(EmailSendJob.created_at.desc())
+            .limit(limit)
+        )
         result = await db.execute(q)
         rows = result.scalars().all()
 
@@ -91,7 +136,10 @@ async def list_jobs(
         senders_by_id = {}
         if s_ids:
             s_res = await db.execute(
-                select(SenderIdentity).where(SenderIdentity.id.in_(s_ids))
+                select(SenderIdentity).where(
+                    SenderIdentity.id.in_(s_ids),
+                    SenderIdentity.client_id == user.client_id,
+                )
             )
             senders_by_id = {s.id: s for s in s_res.scalars().all()}
 
@@ -124,24 +172,9 @@ async def sender_health(
     project_id: Optional[str] = Query(None, description="Filter senders by project/campaign"),
     user: ServiceUser = Depends(get_current_user),
 ):
-    """Return health summary of senders."""
+    """Return health summary of senders for the current account."""
     async with AsyncSessionFactory() as db:
-        if project_id:
-            try:
-                pid = _uuid.UUID(project_id)
-                from app.models.campaign_sender import CampaignSender
-                q = select(SenderIdentity).join(
-                    CampaignSender, SenderIdentity.id == CampaignSender.sender_id
-                ).where(
-                    CampaignSender.project_id == pid,
-                    SenderIdentity.is_active == True
-                )
-            except ValueError:
-                q = select(SenderIdentity).where(SenderIdentity.is_active == True)
-        else:
-            q = select(SenderIdentity).where(SenderIdentity.is_active == True)
-
-        senders = (await db.execute(q)).scalars().all()
+        senders = await _get_client_active_senders(db, user.client_id, project_id)
 
     senders_out = []
     for s in senders:
@@ -167,24 +200,9 @@ async def sender_circuit_health(
     project_id: Optional[str] = Query(None, description="Filter senders by project/campaign"),
     user: ServiceUser = Depends(get_current_user),
 ):
-    """Return circuit-breaker health state per sender."""
+    """Return circuit-breaker health state per sender for the current account."""
     async with AsyncSessionFactory() as db:
-        if project_id:
-            try:
-                pid = _uuid.UUID(project_id)
-                from app.models.campaign_sender import CampaignSender
-                q = select(SenderIdentity).join(
-                    CampaignSender, SenderIdentity.id == CampaignSender.sender_id
-                ).where(
-                    CampaignSender.project_id == pid,
-                    SenderIdentity.is_active == True
-                )
-            except ValueError:
-                q = select(SenderIdentity).where(SenderIdentity.is_active == True)
-        else:
-            q = select(SenderIdentity).where(SenderIdentity.is_active == True)
-
-        senders = (await db.execute(q)).scalars().all()
+        senders = await _get_client_active_senders(db, user.client_id, project_id)
 
     circuit_out = []
     for s in senders:
@@ -212,6 +230,7 @@ async def client_send_status(
     user: ServiceUser = Depends(get_current_user),
 ):
     """Return sending pause/resume state for a client."""
+    _assert_client_access(user, client_id)
     try:
         r = await EmailSenderService.get_redis()
         pause_key = f"gtmr:send_paused:{client_id}"
@@ -234,6 +253,7 @@ async def pause_sending(
     user: ServiceUser = Depends(get_current_user),
 ):
     """Pause all outgoing sends for a client."""
+    _assert_client_access(user, client_id)
     try:
         r = await EmailSenderService.get_redis()
         pause_key = f"gtmr:send_paused:{client_id}"
@@ -252,6 +272,7 @@ async def resume_sending(
     user: ServiceUser = Depends(get_current_user),
 ):
     """Resume sends for a client that was paused."""
+    _assert_client_access(user, client_id)
     try:
         r = await EmailSenderService.get_redis()
         pause_key = f"gtmr:send_paused:{client_id}"
@@ -459,7 +480,10 @@ async def retry_job(job_id: str, user: ServiceUser = Depends(get_current_user)):
 
     async with AsyncSessionFactory() as db:
         job = (await db.execute(
-            select(EmailSendJob).where(EmailSendJob.id == job_uuid)
+            select(EmailSendJob).where(
+                EmailSendJob.id == job_uuid,
+                EmailSendJob.client_id == user.client_id,
+            )
         )).scalar_one_or_none()
 
         if not job:
@@ -486,6 +510,7 @@ async def retry_all_failed(
     async with AsyncSessionFactory() as db:
         q = select(EmailSendJob).where(
             EmailSendJob.project_id == project_uuid,
+            EmailSendJob.client_id == user.client_id,
             EmailSendJob.status == "failed",
         )
         jobs = (await db.execute(q)).scalars().all()

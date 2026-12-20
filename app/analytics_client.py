@@ -15,12 +15,11 @@ TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 
 
 def _resolve_analytics_url() -> str:
+    if getattr(settings, "STANDALONE_MODE", True):
+        return ""
     url = (getattr(settings, "ANALYTICS_SERVICE_URL", None) or "").strip()
     if not url or "analytics-service:8003" in url:
-        gtmr_url = getattr(settings, "GTMR_API_URL", "") or ""
-        if "dev.gtmer.ai" in gtmr_url:
-            return "https://dev.gtmer.ai/analytics-service"
-        return "http://gtmer-alb-dev-1395471803.ap-south-1.elb.amazonaws.com/analytics-service"
+        return ""
     return url.rstrip("/")
 
 
@@ -44,6 +43,9 @@ class AnalyticsClient:
         2. Rewrite all links in the HTML body to tracked versions
         Returns the modified HTML with pixel + tracked links, or None on failure.
         """
+        base_url = _resolve_analytics_url()
+        if not base_url:
+            return None
         try:
             payload = {
                 "html_body": html_body,
@@ -58,7 +60,6 @@ class AnalyticsClient:
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {token}",
             }
-            base_url = _resolve_analytics_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
                 resp = await client.post(
                     f"{base_url}/api/emails/prepare",
@@ -79,9 +80,11 @@ class AnalyticsClient:
         created_at: Optional[int] = None,
     ) -> bool:
         """Register tracking_id with its project_id and client_id in Analytics DB."""
+        base_url = _resolve_analytics_url()
+        if not base_url:
+            return False
         import time
         try:
-            base_url = _resolve_analytics_url()
             endpoint = f"{base_url}/track/register" if not base_url.endswith("/track") else f"{base_url}/register"
             payload = {
                 "tracking_id": str(tracking_id),

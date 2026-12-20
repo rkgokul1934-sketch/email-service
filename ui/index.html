@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GTMR Email Service — Control Center</title>
+  <title>Email Outreach Service — Control Center</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -13,8 +13,8 @@
       <div class="brand">
         <div class="brand-logo">✉</div>
         <div>
-          <div class="brand-title">GTMR Email</div>
-          <div class="brand-sub">Microservice UI</div>
+          <div class="brand-title">Email Outreach</div>
+          <div class="brand-sub">Standalone Suite</div>
         </div>
       </div>
 
@@ -33,6 +33,9 @@
         </button>
         <button class="nav-btn" data-tab="warmup">
           <span class="nav-icon">🔥</span> Warmup (P2P)
+        </button>
+        <button class="nav-btn" data-tab="soul">
+          <span class="nav-icon">🧠</span> Soul &amp; Brand
         </button>
         <button class="nav-btn" data-tab="templates">
           <span class="nav-icon">📝</span> Templates
@@ -91,7 +94,7 @@
       <section id="auth-screen" class="auth-screen hidden">
         <div class="auth-card">
           <div class="auth-header">
-            <h2>GTMR Email Service</h2>
+            <h2>Email Outreach Service</h2>
             <p>Sign in or create an account to manage senders, spam guardrails, and send tests.</p>
           </div>
 
@@ -129,7 +132,7 @@
           </form>
 
           <details class="auth-ext-jwt">
-            <summary>Advanced: Paste External GTMR JWT Token</summary>
+            <summary>Advanced: Paste External JWT Token</summary>
             <form id="auth-jwt-form" class="auth-form" style="margin-top: 10px;">
               <div class="form-group">
                 <label for="ext-jwt-input">Bearer JWT (HS256)</label>

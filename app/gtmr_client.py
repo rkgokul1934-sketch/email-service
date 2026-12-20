@@ -24,6 +24,10 @@ class GTMRClient:
         self.service_key = settings.GTMR_SERVICE_KEY
         self._cached_api_url = None
 
+    def _is_disabled(self) -> bool:
+        """Disable all external CRM/GTMR calls when running standalone."""
+        return bool(getattr(settings, "STANDALONE_MODE", True)) or not (self.base_url or "").strip()
+
     async def _get_api_url(self) -> str:
         """Resolve active API URL dynamically (port 18000 vs 8000) and cache indefinitely."""
         if "127.0.0.1" not in self.base_url and "localhost" not in self.base_url:
@@ -60,6 +64,8 @@ class GTMRClient:
 
     async def get_record(self, project_id: str, record_id: str, token: str = None) -> Optional[Dict]:
         """Fetch a single lead record with all data."""
+        if self._is_disabled():
+            return None
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -79,7 +85,7 @@ class GTMRClient:
 
     async def get_bulk_records(self, record_ids: List[str], token: str = None) -> List[Dict]:
         """Fetch bulk records to get lead names and emails."""
-        if not record_ids:
+        if not record_ids or self._is_disabled():
             return []
             
         try:
@@ -102,6 +108,8 @@ class GTMRClient:
 
     async def get_soul(self, project_id: str, token: str = None) -> Optional[Dict]:
         """Fetch the effective soul (project-level or client-level)."""
+        if self._is_disabled():
+            return None
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -122,6 +130,8 @@ class GTMRClient:
 
     async def get_notes(self, project_id: str, record_id: str, token: str = None) -> List[str]:
         """Fetch activity notes for a lead."""
+        if self._is_disabled():
+            return []
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -143,6 +153,8 @@ class GTMRClient:
 
     async def get_projects(self, token: str = None) -> List[Dict]:
         """Fetch all active projects (for scanning)."""
+        if self._is_disabled():
+            return []
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -165,6 +177,8 @@ class GTMRClient:
         self, project_id: str, token: str = None, limit: int = 100, offset: int = 0
     ) -> List[Dict]:
         """Fetch records from a project for email queue scanning."""
+        if self._is_disabled():
+            return []
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -186,6 +200,8 @@ class GTMRClient:
 
     async def get_website_pages(self, website_id: str, token: str = None) -> List[Dict]:
         """Fetch crawled website pages for a lead."""
+        if self._is_disabled():
+            return []
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -206,6 +222,8 @@ class GTMRClient:
 
     async def get_page_content(self, page_id: str, token: str = None) -> Optional[Dict]:
         """Fetch content for a single crawled page."""
+        if self._is_disabled():
+            return None
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -225,7 +243,9 @@ class GTMRClient:
             return None
 
     async def get_service_token(self, client_id: str) -> Optional[str]:
-        """Get a service JWT from GTMR API for background queue operations."""
+        """Get a service JWT for background operations (disabled in standalone mode)."""
+        if self._is_disabled():
+            return None
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -248,6 +268,8 @@ class GTMRClient:
     async def get_sender_name(self, token: str = None) -> str:
         """Fetch the logged-in user's full name for use in email signatures.
         Falls back to 'The Team' if unavailable so email generation never fails."""
+        if self._is_disabled():
+            return "The Team"
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
@@ -265,6 +287,8 @@ class GTMRClient:
 
     async def get_sender_profile(self, token: str = None) -> dict:
         """Fetch the logged-in user's profile for email signature and variables."""
+        if self._is_disabled():
+            return {}
         try:
             api_url = await self._get_api_url()
             async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
@@ -286,7 +310,9 @@ class GTMRClient:
         ai_function: str, latency_ms: int = 0, reference_id: str = None,
         project_id: str = None, idempotency_key: str = None
     ) -> float:
-        """Log AI usage and deduct fractional tokens via Core API (with retries & idempotency)."""
+        """Log AI usage and deduct fractional tokens via Core API (no-op in standalone mode)."""
+        if self._is_disabled():
+            return 0.0
         import asyncio
         import httpx
 

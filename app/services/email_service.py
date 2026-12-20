@@ -38,9 +38,9 @@ class EmailService:
 
         from app.config import settings
         base_url = (
-            getattr(settings, "GTMR_API_URL", None)
+            (None if getattr(settings, "STANDALONE_MODE", True) else getattr(settings, "GTMR_API_URL", None))
             or getattr(settings, "BASE_URL", None)
-            or "http://localhost:8000/api/v1"
+            or "http://localhost:8001"
         )
         base_no_api = base_url.replace("/api/v1", "").rstrip("/")
 
@@ -89,6 +89,7 @@ class EmailService:
 
         # 1. Fetch record and soul concurrently from GTMR (with standalone LocalLead fallback)
         used_local_lead = False
+        local_lead = None
         record_data, soul = await asyncio.gather(
             gtmr_client.get_record(str(project_id), str(record_id), token),
             gtmr_client.get_soul(str(project_id), token)
@@ -115,7 +116,8 @@ class EmailService:
         if not record_data:
             raise ValueError("Record not found")
         if not soul:
-            soul = {"company_name": "GTMR", "project_name": "Outreach"}
+            from app.services.soul_service import SoulService
+            soul = await SoulService.resolve_standalone_soul(db, client_id)
 
         lead_data = record_data.get("data", {})
         lead_summary = lead_data.get("_soul_summary")
@@ -155,6 +157,21 @@ class EmailService:
         activity_notes = results[1] or []
         sender_profile = results[2] or {}
 
+        # Standalone auto-audit: inspect lead's website look/behavior & business needs before drafting
+        website_audit = lead_data.get("_website_audit") if isinstance(lead_data.get("_website_audit"), dict) else None
+        if include_website_content and local_lead is not None and (not website_audit or not website_content):
+            try:
+                from app.services.lead_website_analyzer import LeadWebsiteAnalyzer
+                website_audit, analyzed_text = await LeadWebsiteAnalyzer.ensure_lead_audit(
+                    db=db, lead=local_lead, soul=soul
+                )
+                if analyzed_text and not website_content:
+                    website_content = analyzed_text
+                if not lead_summary and isinstance(local_lead.custom_fields, dict):
+                    lead_summary = local_lead.custom_fields.get("_soul_summary")
+            except Exception as audit_err:
+                logger.warning(f"Lead website auto-audit skipped (non-fatal) for {record_id}: {audit_err}")
+
         # Run database queries sequentially to prevent concurrent AsyncSession usage
         prior_emails = await EmailService._get_prior_emails(db, record_id, max_prior_emails)
         next_version = await EmailService._get_next_version(db, record_id)
@@ -180,12 +197,12 @@ class EmailService:
         if db_sender:
             sender_name = db_sender.display_name or "The Team"
             sender_email = db_sender.email or ""
-            sender_company = soul.get("company_name") or soul.get("project_name") or ""
+            sender_company = (soul.get("company_name") or "").strip()
             sender_title = "Outreach Specialist"
             logger.info(f"Using rotated database sender: {sender_name} <{sender_email}> (domain={db_sender.domain})")
         else:
             sender_name = sender_profile.get("full_name") or sender_profile.get("name") or "The Team"
-            sender_company = sender_profile.get("client_name") or ""
+            sender_company = (soul.get("company_name") or sender_profile.get("client_name") or "").strip()
             sender_email = sender_profile.get("email") or ""
             sender_title = "Outreach Specialist"
             logger.info(f"No database sender configured, using fallback profile: {sender_name}")
@@ -248,9 +265,8 @@ class EmailService:
             # Build substitution context — include company_name alias for CRM fields like column00
             company_name_val = (
                 lead_data.get("company_name")
+                or lead_data.get("company")
                 or lead_data.get("column00")
-                or soul.get("company_name")
-                or soul.get("project_name")
                 or ""
             )
             # Recipient greeting & name helpers (person first name -> company team -> there)
@@ -292,6 +308,13 @@ class EmailService:
                 "website_url":           main_website,
                 "company_website":       main_website,
                 "booking_url":           booking_url,
+                # Lead website audit variables
+                "website_status":        (website_audit or {}).get("quality_status", ""),
+                "website_score":         str((website_audit or {}).get("score", "")),
+                "website_issues":        "; ".join((website_audit or {}).get("issues_found") or []),
+                "website_improvements":  "; ".join((website_audit or {}).get("suggested_improvements") or []),
+                "business_needs":        "; ".join((website_audit or {}).get("identified_needs") or []),
+                "outreach_angle":        (website_audit or {}).get("outreach_angle", ""),
             }
             resolved_subject = _substitute_vars(chosen_tpl.subject or "", subst_ctx)
             resolved_body    = _substitute_vars(chosen_tpl.body or "", subst_ctx)
@@ -320,6 +343,7 @@ class EmailService:
                 sender_title=sender_title,
                 template_subject=resolved_subject,
                 template_body=resolved_body,
+                website_audit=website_audit,
             )
 
         if not email_data:
@@ -340,6 +364,7 @@ class EmailService:
                 sender_company=sender_company,
                 sender_email=sender_email,
                 sender_title=sender_title,
+                website_audit=website_audit,
             )
 
         # Version and email_type determined at start
@@ -385,6 +410,7 @@ class EmailService:
                     sender_title=sender_title,
                     template_subject=resolved_subject if chosen_tpl is not None else "",
                     template_body=resolved_body if chosen_tpl is not None else "",
+                    website_audit=website_audit,
                 )
                 if retry_data and retry_data.get("body"):
                     retry_spam = SpamCheckerService.analyze_email(
@@ -437,6 +463,8 @@ class EmailService:
                 "spam_risk_level": spam_res["risk_level"],
                 "spam_passed": spam_res["passed"],
                 "spam_warnings": spam_res["warnings"],
+                "website_quality": (website_audit or {}).get("quality_status"),
+                "website_score": (website_audit or {}).get("score"),
             },
             status="draft",
             created_by=user_id,

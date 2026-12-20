@@ -5,6 +5,7 @@ import { renderLeads } from "./tabs/leads.js";
 import { renderSenders } from "./tabs/senders.js";
 import { renderWarmup } from "./tabs/warmup.js";
 import { renderTemplates } from "./tabs/templates.js";
+import { renderSoul } from "./tabs/soul.js";
 import { renderDocuments } from "./tabs/documents.js";
 import { renderPolicy } from "./tabs/policy.js";
 import { renderQueues } from "./tabs/queues.js";
@@ -16,6 +17,7 @@ const TABS = {
   leads: renderLeads,
   senders: renderSenders,
   warmup: renderWarmup,
+  soul: renderSoul,
   templates: renderTemplates,
   documents: renderDocuments,
   policy: renderPolicy,
@@ -131,7 +133,7 @@ function init() {
     saveConfig({
       baseUrl: state.baseUrl,
       token: "",
-      projectId: state.projectId,
+      projectId: "",
       clientId: "",
     });
     syncTopBar();
@@ -141,9 +143,19 @@ function init() {
   document.getElementById("auth-tab-login").onclick = () => switchAuthMode("login");
   document.getElementById("auth-tab-register").onclick = () => switchAuthMode("register");
 
+  const _nextProjectIdForSession = (prevClientId, nextToken, nextClientId) => {
+    const claims = decodeJwt(nextToken);
+    const resolvedClientId = nextClientId || claims?.client_id || "";
+    if (prevClientId && resolvedClientId && prevClientId !== resolvedClientId) {
+      return "";
+    }
+    return document.getElementById("cfg-project-id").value;
+  };
+
   document.getElementById("auth-login-form").onsubmit = async (e) => {
     e.preventDefault();
     try {
+      const prevClientId = state.clientId || decodeJwt(state.token)?.client_id || "";
       saveConfig({
         baseUrl: document.getElementById("cfg-base-url").value,
         token: "",
@@ -160,7 +172,7 @@ function init() {
       saveConfig({
         baseUrl: state.baseUrl,
         token: res.access_token,
-        projectId: document.getElementById("cfg-project-id").value,
+        projectId: _nextProjectIdForSession(prevClientId, res.access_token, res.user?.client_id),
         clientId: res.user?.client_id || "",
       });
       syncTopBar();
@@ -175,10 +187,11 @@ function init() {
   document.getElementById("auth-register-form").onsubmit = async (e) => {
     e.preventDefault();
     try {
+      const prevClientId = state.clientId || decodeJwt(state.token)?.client_id || "";
       saveConfig({
         baseUrl: document.getElementById("cfg-base-url").value,
         token: "",
-        projectId: document.getElementById("cfg-project-id").value,
+        projectId: "",
         clientId: "",
       });
       const name = document.getElementById("reg-name").value.trim();
@@ -192,7 +205,7 @@ function init() {
       saveConfig({
         baseUrl: state.baseUrl,
         token: res.access_token,
-        projectId: document.getElementById("cfg-project-id").value,
+        projectId: _nextProjectIdForSession(prevClientId, res.access_token, res.user?.client_id),
         clientId: res.user?.client_id || "",
       });
       syncTopBar();
@@ -210,10 +223,11 @@ function init() {
     if (!decodeJwt(token)) {
       return toast("Invalid JWT format", "error");
     }
+    const prevClientId = state.clientId || decodeJwt(state.token)?.client_id || "";
     saveConfig({
       baseUrl: document.getElementById("cfg-base-url").value,
       token,
-      projectId: document.getElementById("cfg-project-id").value,
+      projectId: _nextProjectIdForSession(prevClientId, token, ""),
       clientId: "",
     });
     syncTopBar();

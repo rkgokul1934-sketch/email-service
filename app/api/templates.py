@@ -172,27 +172,15 @@ def _render_template(subject: str, body: str, data: dict) -> tuple[str, list]:
 
 
 async def _get_template(db: AsyncSession, template_id: UUID, client_id: UUID) -> EmailTemplate:
-    from app.config import settings
-    print(f"[_get_template] template_id={template_id}, user_client_id={client_id}, DEBUG={settings.DEBUG}", flush=True)
-    
-    if settings.DEBUG:
-        # Dev mode: skip client_id filter to avoid mismatch issues between services
-        result = await db.execute(
-            select(EmailTemplate).where(EmailTemplate.id == template_id)
+    result = await db.execute(
+        select(EmailTemplate).where(
+            EmailTemplate.id == template_id,
+            EmailTemplate.client_id == client_id,
         )
-    else:
-        result = await db.execute(
-            select(EmailTemplate).where(
-                EmailTemplate.id == template_id,
-                EmailTemplate.client_id == client_id,
-            )
-        )
+    )
     t = result.scalar_one_or_none()
     if not t:
-        print(f"[_get_template] Template {template_id} NOT FOUND in DB at all!", flush=True)
         raise HTTPException(404, "Template not found")
-    
-    print(f"[_get_template] FOUND template '{t.name}' (db_client={t.client_id})", flush=True)
     return t
 
 
@@ -213,14 +201,7 @@ async def list_templates(
       - Campaign-specific templates for that project
       - Org-wide templates (project_id IS NULL) as shared library
     """
-    from app.config import settings
-    print(f"[list_templates] user.client_id={user.client_id}, DEBUG={settings.DEBUG}", flush=True)
-    
-    if settings.DEBUG:
-        # Dev mode: skip client_id filter to avoid mismatch issues
-        query = select(EmailTemplate)
-    else:
-        query = select(EmailTemplate).where(EmailTemplate.client_id == user.client_id)
+    query = select(EmailTemplate).where(EmailTemplate.client_id == user.client_id)
 
     if project_id:
         # Campaign templates + org-wide shared
@@ -328,12 +309,18 @@ async def get_template_variables(
         ("timezone", "Timezone", "text"),
         ("sender_name", "Sender Name", "text"),
         ("greeting", "Greeting", "text"),
+        ("website_status", "Website Quality Status", "text"),
+        ("website_score", "Website Audit Score", "text"),
+        ("website_issues", "Website Issues Found", "text"),
+        ("website_improvements", "Website Improvements", "text"),
+        ("business_needs", "Identified Business Needs", "text"),
+        ("outreach_angle", "Outreach Angle", "text"),
     ]
     seen_keys = {k for k, _, _ in base_vars}
     q = select(LocalLead).where(LocalLead.client_id == user.client_id).limit(50)
     for lead in (await db.execute(q)).scalars().all():
         for ck in (lead.custom_fields or {}).keys():
-            if ck not in seen_keys:
+            if not str(ck).startswith("_") and ck not in seen_keys:
                 seen_keys.add(ck)
                 base_vars.append((ck, ck.replace("_", " ").title(), "text"))
 
@@ -458,9 +445,6 @@ async def _resolve_preview_context(
         except Exception:
             sender_name = ""
 
-    if not soul and local_lead:
-        soul = {"company_name": "GTMR", "project_name": "Standalone Outreach"}
-
     if not sender_name:
         snd = (await db.execute(
             select(SenderIdentity)
@@ -468,6 +452,10 @@ async def _resolve_preview_context(
             .limit(1)
         )).scalar_one_or_none()
         sender_name = (snd.display_name or snd.email.split("@")[0]) if snd else "Alex"
+
+    if not soul:
+        from app.services.soul_service import SoulService
+        soul = await SoulService.resolve_standalone_soul(db, client_id, fallback_company_name=sender_name)
 
     return lead_data or {}, soul, sender_name
 
@@ -526,14 +514,15 @@ async def _generate_preview_result(
         lead_data, soul, sender_name = await _resolve_preview_context(
             db, client_id, req.project_id, req.record_id
         )
-
-    if not lead_data:
-        raise Exception("The selected record could not be found in local leads or gtmer-core-api.")
-    if not soul:
-        soul = {"company_name": "GTMR", "project_name": "Standalone Outreach"}
+        if not lead_data:
+            raise Exception("The selected record could not be found in local leads or gtmer-core-api.")
+        if not soul:
+            from app.services.soul_service import SoulService
+            soul = await SoulService.resolve_standalone_soul(db, client_id, fallback_company_name=sender_name)
 
     # 3. Website content (best-effort when token is available)
     website_content = ""
+    website_audit = lead_data.get("_website_audit") if isinstance(lead_data.get("_website_audit"), dict) else None
     fc = lead_data.get("_firecrawl", {})
     website_id = fc.get("firecrawl_website_id") if isinstance(fc, dict) else None
     if website_id:
@@ -553,12 +542,45 @@ async def _generate_preview_result(
         except Exception:
             pass  # non-fatal
 
+    if not website_audit or not website_content:
+        try:
+            from app.models.local_lead import LocalLead
+            from app.services.lead_website_analyzer import LeadWebsiteAnalyzer
+            async with AsyncSessionFactory() as adb:
+                try:
+                    rid_uuid = UUID(str(req.record_id))
+                except ValueError:
+                    rid_uuid = None
+                if rid_uuid:
+                    local_lead = (await adb.execute(
+                        select(LocalLead).where(LocalLead.id == rid_uuid, LocalLead.client_id == client_id).limit(1)
+                    )).scalar_one_or_none()
+                    if local_lead:
+                        website_audit, analyzed_text = await LeadWebsiteAnalyzer.ensure_lead_audit(
+                            adb, local_lead, soul=soul
+                        )
+                        await adb.commit()
+                        if analyzed_text and not website_content:
+                            website_content = analyzed_text
+                        if isinstance(local_lead.custom_fields, dict) and local_lead.custom_fields.get("_soul_summary"):
+                            lead_data["_soul_summary"] = local_lead.custom_fields["_soul_summary"]
+        except Exception:
+            pass
+
     lead_summary = lead_data.get("_soul_summary")
 
     # 6. Build full substitution context (lead + sender + computed variables)
     #    Keeps {[ai:...]} tokens intact — only {{var}} tokens are resolved here.
     from app.core.ai_provider import _substitute_vars
+    sender_company = (soul.get("company_name") or "").strip()
     subst_ctx = _build_substitution_context(lead_data, sender_name=sender_name)
+    subst_ctx.setdefault("sender_company", sender_company)
+    subst_ctx.setdefault("website_status", (website_audit or {}).get("quality_status", ""))
+    subst_ctx.setdefault("website_score", str((website_audit or {}).get("score", "")))
+    subst_ctx.setdefault("website_issues", "; ".join((website_audit or {}).get("issues_found") or []))
+    subst_ctx.setdefault("website_improvements", "; ".join((website_audit or {}).get("suggested_improvements") or []))
+    subst_ctx.setdefault("business_needs", "; ".join((website_audit or {}).get("identified_needs") or []))
+    subst_ctx.setdefault("outreach_angle", (website_audit or {}).get("outreach_angle", ""))
     rendered_subject = _substitute_vars(template_subject, subst_ctx)
     rendered_body    = _substitute_vars(template_body,    subst_ctx)
 
@@ -576,8 +598,10 @@ async def _generate_preview_result(
         body_instruction=body_instruction or "",
         pipeline_stage="",
         sender_name=sender_name,
+        sender_company=sender_company,
         template_subject=rendered_subject,
         template_body=rendered_body,
+        website_audit=website_audit,
     )
 
     return {

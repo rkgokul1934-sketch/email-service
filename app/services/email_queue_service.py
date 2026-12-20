@@ -90,6 +90,8 @@ class EmailQueueService:
         })
         await r.zadd(QUEUE_KEY, {item: priority})
         await r.hincrby(STATS_KEY, "total_enqueued", 1)
+        if client_id:
+            await r.hincrby(f"{STATS_KEY}:{client_id}", "total_enqueued", 1)
         logger.info(f"Email queue: enqueued record={record_id[:8]} type={email_type} priority={priority}")
 
     @classmethod
@@ -104,15 +106,16 @@ class EmailQueueService:
         return item
 
     @classmethod
-    async def complete(cls, record_id: str, success: bool, detail: str = ""):
+    async def complete(cls, record_id: str, success: bool, detail: str = "", client_id: str = ""):
         r = await cls.get_redis()
         await r.srem(PROCESSING_KEY, record_id)
-        if success:
-            await r.hincrby(STATS_KEY, "total_completed", 1)
-        else:
-            await r.hincrby(STATS_KEY, "total_failed", 1)
+        stat_field = "total_completed" if success else "total_failed"
+        await r.hincrby(STATS_KEY, stat_field, 1)
+        if client_id:
+            await r.hincrby(f"{STATS_KEY}:{client_id}", stat_field, 1)
         log_entry = json.dumps({
             "record_id": record_id,
+            "client_id": client_id,
             "success": success,
             "detail": detail[:300],
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -121,13 +124,16 @@ class EmailQueueService:
         await r.ltrim(LOG_KEY, 0, MAX_LOG_ENTRIES - 1)
 
     @classmethod
-    async def skip(cls, record_id: str, reason: str):
+    async def skip(cls, record_id: str, reason: str, client_id: str = ""):
         """Log a skip without counting as failure."""
         r = await cls.get_redis()
         await r.srem(PROCESSING_KEY, record_id)
         await r.hincrby(STATS_KEY, "total_skipped", 1)
+        if client_id:
+            await r.hincrby(f"{STATS_KEY}:{client_id}", "total_skipped", 1)
         log_entry = json.dumps({
             "record_id": record_id,
+            "client_id": client_id,
             "success": None,
             "detail": f"SKIP: {reason}",
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -136,11 +142,18 @@ class EmailQueueService:
         await r.ltrim(LOG_KEY, 0, MAX_LOG_ENTRIES - 1)
 
     @classmethod
-    async def get_stats(cls) -> dict:
+    async def get_stats(cls, client_id: str = "") -> dict:
         r = await cls.get_redis()
-        stats = await r.hgetall(STATS_KEY)
-        queue_size = await r.zcard(QUEUE_KEY)
-        processing = await r.scard(PROCESSING_KEY)
+        global_stats = await r.hgetall(STATS_KEY)
+        if client_id:
+            stats = await r.hgetall(f"{STATS_KEY}:{client_id}")
+            raw_items = await r.zrange(QUEUE_KEY, 0, -1)
+            queue_size = sum(1 for raw in raw_items if json.loads(raw).get("client_id") == client_id)
+            processing = 0
+        else:
+            stats = global_stats
+            queue_size = await r.zcard(QUEUE_KEY)
+            processing = await r.scard(PROCESSING_KEY)
         return {
             "queue_size": queue_size,
             "processing": processing,
@@ -149,14 +162,17 @@ class EmailQueueService:
             "total_failed": int(stats.get("total_failed", 0)),
             "total_skipped": int(stats.get("total_skipped", 0)),
             "worker_running": cls._running,
-            "last_scan": stats.get("last_scan"),
+            "last_scan": global_stats.get("last_scan"),
         }
 
     @classmethod
-    async def get_log(cls, limit: int = 50) -> list:
+    async def get_log(cls, limit: int = 50, client_id: str = "") -> list:
         r = await cls.get_redis()
-        entries = await r.lrange(LOG_KEY, 0, limit - 1)
-        return [json.loads(e) for e in entries]
+        entries = await r.lrange(LOG_KEY, 0, MAX_LOG_ENTRIES - 1)
+        parsed = [json.loads(e) for e in entries]
+        if client_id:
+            parsed = [e for e in parsed if e.get("client_id") == client_id]
+        return parsed[:limit]
 
     @classmethod
     async def clear_queue(cls):
@@ -166,24 +182,37 @@ class EmailQueueService:
     # ─── Scanner: Eligibility Engine ──────────────────
 
     @classmethod
-    async def scan_for_eligible(cls, token: str = None) -> int:
+    async def scan_for_eligible(cls, token: str = None, client_id: str = "") -> int:
         """
-        Scan all projects for leads eligible for email generation.
-        Uses the GTMR API to fetch projects and records.
+        Scan local leads (or external CRM when STANDALONE_MODE=False) for eligible email generation.
         """
         r = await cls.get_redis()
         enqueued = 0
 
         try:
-            projects = await gtmr_client.get_projects(token)
+            projects = [] if getattr(settings, "STANDALONE_MODE", True) else await gtmr_client.get_projects(token)
             if not projects:
-                # Standalone fallback: scan LocalLead rows
+                # Standalone mode: scan LocalLead rows, skipping replied & suppressed contacts
                 from app.models.local_lead import LocalLead
                 async with AsyncSessionFactory() as local_db:
+                    q = select(LocalLead).where(LocalLead.replied == False)
+                    if client_id:
+                        try:
+                            q = q.where(LocalLead.client_id == uuid.UUID(client_id))
+                        except ValueError:
+                            return 0
                     leads = (await local_db.execute(
-                        select(LocalLead).where(LocalLead.replied == False).order_by(LocalLead.created_at.desc()).limit(200)
+                        q.order_by(LocalLead.created_at.desc()).limit(200)
                     )).scalars().all()
                     for ld in leads:
+                        is_sup = (await local_db.execute(
+                            select(EmailSuppression.id).where(
+                                EmailSuppression.client_id == ld.client_id,
+                                EmailSuppression.email == (ld.email or "").strip().lower(),
+                            ).limit(1)
+                        )).scalar_one_or_none()
+                        if is_sup:
+                            continue
                         has_draft = (await local_db.execute(
                             select(EmailDraft.id).where(EmailDraft.record_id == ld.id).limit(1)
                         )).scalar_one_or_none()
@@ -434,7 +463,7 @@ class EmailQueueService:
                         select(LocalLead.id).where(LocalLead.id == uuid.UUID(record_id)).limit(1)
                     )).scalar_one_or_none()
                 if not has_local:
-                    await cls.complete(record_id, False, "Failed to get service token for GTMR API")
+                    await cls.complete(record_id, False, "Lead record not found in local database", client_id=client_id)
                     return True
 
             async with AsyncSessionFactory() as db:
@@ -449,7 +478,7 @@ class EmailQueueService:
                 )
                 pending = existing.scalars().first()
                 if pending:
-                    await cls.skip(record_id, f"Pending {pending.status} email v{pending.version} exists")
+                    await cls.skip(record_id, f"Pending {pending.status} email v{pending.version} exists", client_id=client_id)
                     return True
 
                 result = await EmailService.generate_email(
@@ -471,16 +500,16 @@ class EmailQueueService:
 
                 version = result.get("context_summary", {}).get("version", "?")
                 if auto_approved:
-                    await cls.complete(record_id, True, f"v{version} {email_type} generated + auto-approved")
+                    await cls.complete(record_id, True, f"v{version} {email_type} generated + auto-approved", client_id=client_id)
                     logger.info(f"Email generated + auto-approved: record={record_id[:8]} v{version}")
                 else:
-                    await cls.complete(record_id, True, f"v{version} {email_type} generated (pending review)")
+                    await cls.complete(record_id, True, f"v{version} {email_type} generated (pending review)", client_id=client_id)
                     logger.info(f"Email generated: record={record_id[:8]} v{version}")
                 return True
 
         except Exception as e:
             logger.error(f"Email queue error for {record_id[:8]}: {e}")
-            await cls.complete(record_id, False, str(e)[:200])
+            await cls.complete(record_id, False, str(e)[:200], client_id=client_id)
             return True
 
     @classmethod
