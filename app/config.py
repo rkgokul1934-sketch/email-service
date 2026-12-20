@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     # Email sending
     SMTP_ENCRYPTION_KEY: str = ""
     BASE_URL: str = "http://localhost:8001"
+    APPEND_TID_ON_CLICK_REDIRECT: bool = False
 
     # Queue config (email generation)
     EMAIL_QUEUE_ENABLED: bool = True

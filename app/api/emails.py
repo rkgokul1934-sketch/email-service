@@ -88,6 +88,7 @@ class EmailDraftResponse(BaseModel):
     updated_at: datetime
     opens: Optional[int] = 0
     clicks: Optional[int] = 0
+    replies: Optional[int] = 0
     bounces: Optional[int] = 0
     tracking_id: Optional[str] = None
     visitor_location: Optional[dict] = None

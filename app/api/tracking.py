@@ -16,6 +16,7 @@ from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.config import settings
 from app.database import get_db
 from app.models.email_send_job import EmailSendJob
 from app.models.email_tracking_event import EmailTrackingEvent
@@ -279,17 +280,18 @@ async def track_click(
         ip=ip,
     )
 
-    # Propagate tracking_id to destination URL
+    # Propagate tracking_id only when explicitly enabled (some WordPress/WAF targets 404 on unknown ?tid=)
     redirect_url = url
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme in ("http", "https"):
-            query_dict = parse_qs(parsed.query, keep_blank_values=True)
-            query_dict["tid"] = [str(tracking_id)]
-            new_query = urlencode(query_dict, doseq=True)
-            redirect_url = urlunparse(parsed._replace(query=new_query))
-    except Exception:
-        redirect_url = url
+    if getattr(settings, "APPEND_TID_ON_CLICK_REDIRECT", False):
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme in ("http", "https"):
+                query_dict = parse_qs(parsed.query, keep_blank_values=True)
+                query_dict["tid"] = [str(tracking_id)]
+                new_query = urlencode(query_dict, doseq=True)
+                redirect_url = urlunparse(parsed._replace(query=new_query))
+        except Exception:
+            redirect_url = url
 
     return RedirectResponse(url=redirect_url, status_code=302)
 

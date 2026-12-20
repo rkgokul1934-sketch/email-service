@@ -157,7 +157,8 @@ class TestEmailTrackingPipeline(unittest.IsolatedAsyncioTestCase):
 
     @patch("app.api.tracking.record_tracking_event")
     def test_endpoint_track_click_redirects_with_tid(self, mock_record):
-        """GET /t/c/{tracking_id}/{hash} redirects to target url with ?tid= appended."""
+        """GET /t/c/{tracking_id}/{hash} redirects cleanly by default and appends ?tid= only when enabled."""
+        from app.config import settings
         mock_record.return_value = AsyncMock()
 
         target_url = "https://www.gtmer.ai/pricing"
@@ -168,8 +169,18 @@ class TestEmailTrackingPipeline(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status_code, 302)
         location = response.headers.get("location", "")
-        self.assertTrue(location.startswith("https://www.gtmer.ai/pricing"))
-        self.assertIn(f"tid={self.tracking_id}", location)
+        self.assertEqual(location, target_url)
+
+        with patch.object(settings, "APPEND_TID_ON_CLICK_REDIRECT", True):
+            resp_tid = self.client.get(
+                f"/t/c/{self.tracking_id}/7a02bab2",
+                params={"url": target_url},
+                follow_redirects=False,
+            )
+            self.assertEqual(resp_tid.status_code, 302)
+            loc_tid = resp_tid.headers.get("location", "")
+            self.assertTrue(loc_tid.startswith("https://www.gtmer.ai/pricing"))
+            self.assertIn(f"tid={self.tracking_id}", loc_tid)
 
     @patch("app.api.tracking.record_tracking_event")
     def test_endpoint_internal_track_event(self, mock_record):

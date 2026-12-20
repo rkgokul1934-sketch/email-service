@@ -192,6 +192,7 @@ class TestStandaloneMode(unittest.TestCase):
         raw_reply = (
             b"From: Lead One <lead1@acme.com>\r\n"
             b"Subject: Re: Quick note\r\n"
+            b"Message-ID: <reply-1@acme.com>\r\n"
             b"In-Reply-To: <msg-123@acme.dev>\r\n"
             b"References: <msg-123@acme.dev>\r\n"
             b"\r\n"
@@ -199,6 +200,7 @@ class TestStandaloneMode(unittest.TestCase):
         parsed = WarmupService._parse_inbound_reply_headers(raw_reply, "alex@acme.dev")
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["from_email"], "lead1@acme.com")
+        self.assertEqual(parsed["message_id"], "<reply-1@acme.com>")
         self.assertIn("<msg-123@acme.dev>", parsed["ref_ids"])
 
         # Auto-submitted OOO should be ignored
@@ -212,6 +214,7 @@ class TestStandaloneMode(unittest.TestCase):
         async def _run():
             lead_id = uuid.uuid4()
             project_id = uuid.uuid4()
+            draft_id = uuid.uuid4()
             sender = SenderIdentity(
                 id=uuid.uuid4(),
                 client_id=self.client_id,
@@ -230,9 +233,20 @@ class TestStandaloneMode(unittest.TestCase):
                     email="lead1@acme.com",
                     name="Lead One",
                 ))
+                db.add(EmailDraft(
+                    id=draft_id,
+                    client_id=self.client_id,
+                    project_id=project_id,
+                    record_id=lead_id,
+                    email_type="cold_outreach",
+                    subject="Quick note",
+                    body="Hi Lead,\n\nQuick note.",
+                    status="sent",
+                    sender_id=sender.id,
+                ))
                 db.add(EmailSendJob(
                     client_id=self.client_id,
-                    email_draft_id=uuid.uuid4(),
+                    email_draft_id=draft_id,
                     sender_id=sender.id,
                     record_id=lead_id,
                     project_id=project_id,
@@ -244,6 +258,12 @@ class TestStandaloneMode(unittest.TestCase):
                 await db.commit()
 
                 ok = await WarmupService.process_inbound_reply(db, sender, parsed)
+                # Two additional separate replies on the same thread + 1 duplicate re-scan of reply-2
+                parsed_2 = {**parsed, "message_id": "<reply-2@acme.com>"}
+                parsed_3 = {**parsed, "message_id": "<reply-3@acme.com>"}
+                await WarmupService.process_inbound_reply(db, sender, parsed_2)
+                await WarmupService.process_inbound_reply(db, sender, parsed_2)  # duplicate re-scan ignored
+                await WarmupService.process_inbound_reply(db, sender, parsed_3)
                 await db.commit()
                 self.assertTrue(ok)
 
@@ -257,6 +277,13 @@ class TestStandaloneMode(unittest.TestCase):
                 self.assertIn("replied", skip_reason.lower())
 
         asyncio.run(_run())
+        all_res = self.client.get("/api/v1/email-service/api/emails/all", headers=self.headers)
+        self.assertEqual(all_res.status_code, 200)
+        self.assertEqual(all_res.json()["emails"][0]["replies"], 3)
+        stats_res = self.client.get("/api/v1/email-service/api/emails/stats", headers=self.headers)
+        self.assertEqual(stats_res.status_code, 200)
+        self.assertEqual(stats_res.json()["stats"]["total_replies"], 1)
+        self.assertEqual(stats_res.json()["stats"]["reply_rate"], 100.0)
 
     def test_generate_email_falls_back_to_local_lead_when_core_unavailable(self):
         async def _run():

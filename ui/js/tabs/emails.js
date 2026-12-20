@@ -219,7 +219,7 @@ export async function renderEmails(container) {
                       ${e.send_status ? `<div style="margin-top:4px">${statusBadge(e.send_status)}</div>` : ""}
                       ${e.send_error ? `<div class="stat-sub" style="color:var(--danger,#ef4444);max-width:260px;white-space:normal;margin-top:4px">${esc(e.send_error)}</div>` : ""}
                     </td>
-                    <td>👁 ${e.opens ?? 0} &nbsp; 🖱 ${e.clicks ?? 0} &nbsp; ⚠ ${e.bounces ?? 0}</td>
+                    <td><span title="Opens">👁 ${e.opens ?? 0}</span> &nbsp; <span title="Clicks">🖱 ${e.clicks ?? 0}</span> &nbsp; <span title="Replies">💬 ${e.replies ?? 0}</span></td>
                     <td><span class="stat-sub">${fmtDate(e.sent_at || e.created_at)}</span></td>
                     <td>
                       <div class="actions-row">
@@ -292,7 +292,7 @@ export async function renderEmails(container) {
         <div class="actions-row" style="gap:6px">
           <span class="badge">👁 ${draft.opens ?? 0} Opens</span>
           <span class="badge">🖱 ${draft.clicks ?? 0} Clicks</span>
-          <span class="badge">⚠ ${draft.bounces ?? 0} Bounces</span>
+          <span class="badge">💬 ${draft.replies ?? 0} Replies</span>
           ${tid ? `<span class="stat-sub">Track ID: ${esc(String(tid).slice(0, 8))}…</span>` : ""}
         </div>
         <button id="md-toggle-view" type="button" class="btn btn-xs">${isSentOrHtml ? "✎ Edit Text" : "👁 Preview Email"}</button>

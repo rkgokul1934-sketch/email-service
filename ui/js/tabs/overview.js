@@ -19,7 +19,7 @@ export async function renderOverview(container) {
     <div class="grid-4" id="ov-kpis">
       <div class="stat-card"><div class="stat-label">Service Health</div><div class="stat-value">…</div></div>
       <div class="stat-card"><div class="stat-label">Emails (Draft / Approved / Sent)</div><div class="stat-value">…</div></div>
-      <div class="stat-card"><div class="stat-label">Open / Click / Bounce</div><div class="stat-value">…</div></div>
+      <div class="stat-card"><div class="stat-label">Open / Click / Reply</div><div class="stat-value">…</div></div>
       <div class="stat-card"><div class="stat-label">Queues (Gen / Send)</div><div class="stat-value">…</div></div>
     </div>
 
@@ -120,9 +120,9 @@ export async function renderOverview(container) {
         <div class="stat-sub">Rejected: ${appQ?.total_rejected ?? "—"} • Scope: ${pid ? pid.slice(0, 8) + "…" : "All projects"}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Engagement (Opens / Clicks / Bounces)</div>
-        <div class="stat-value">${emailRes ? `${emailRes.total_opens ?? 0} / ${emailRes.total_clicks ?? 0} / ${emailRes.total_bounces ?? 0}` : "—"}</div>
-        <div class="stat-sub">${emailRes ? `Open ${emailRes.open_rate ?? 0}% • Click ${emailRes.click_rate ?? 0}% • Bounce ${emailRes.bounce_rate ?? 0}%` : "Authenticate to load"}</div>
+        <div class="stat-label">Engagement (Opens / Clicks / Replies)</div>
+        <div class="stat-value">${emailRes ? `${emailRes.total_opens ?? 0} / ${emailRes.total_clicks ?? 0} / ${emailRes.total_replies ?? 0}` : "—"}</div>
+        <div class="stat-sub">${emailRes ? `Open ${emailRes.open_rate ?? 0}% • Click ${emailRes.click_rate ?? 0}% • Reply ${emailRes.reply_rate ?? 0}%` : "Authenticate to load"}</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">Queues (Gen / Send)</div>

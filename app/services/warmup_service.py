@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import select, func, and_, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.database import AsyncSessionFactory
 from app.models.sender_identity import SenderIdentity
@@ -58,8 +59,10 @@ WARMUP_REPLIES = [
 class WarmupService:
     _running: bool = False
     _task: Optional[asyncio.Task] = None
-    _poll_interval_seconds: int = 600  # Run cycles every 10 minutes
+    _poll_interval_seconds: int = 60  # Poll IMAP for inbound replies & bounces every 60s
+    _dispatch_interval_seconds: int = 600  # Run synthetic P2P warmup dispatch every 10 minutes
     _last_progression_date: Optional[date_type] = None
+    _last_dispatch_at: Optional[datetime] = None
 
     @classmethod
     async def start(cls):
@@ -98,11 +101,16 @@ class WarmupService:
                         await cls.advance_daily_warmup(db)
                         cls._last_progression_date = today
 
-                    # 2. Inbound IMAP Scan & Spam Rescue Cycle
+                    # 2. Inbound IMAP Scan (Replies, Bounces & Spam Rescue)
                     await cls.run_imap_scan_cycle(db)
 
-                    # 3. P2P Synthetic Warmup Dispatch Cycle
-                    await cls.run_dispatch_cycle(db)
+                    # 3. P2P Synthetic Warmup Dispatch Cycle (every _dispatch_interval_seconds)
+                    if (
+                        cls._last_dispatch_at is None
+                        or (now_utc - cls._last_dispatch_at).total_seconds() >= cls._dispatch_interval_seconds
+                    ):
+                        await cls.run_dispatch_cycle(db)
+                        cls._last_dispatch_at = now_utc
 
                     await db.commit()
             except asyncio.CancelledError:
@@ -126,14 +134,12 @@ class WarmupService:
         scan INBOX and SPAM folders for warmup tokens, rescue emails from spam,
         mark them as read/important, and schedule contextual replies.
         """
-        # Fetch active senders with IMAP configured
+        # Fetch active, verified senders with IMAP configured (scan all for replies/bounces; rescue/reply for warmup-enabled)
         result = await db.execute(
             select(SenderIdentity).where(
                 SenderIdentity.is_active == True,
                 SenderIdentity.is_verified == True,
                 SenderIdentity.imap_enabled == True,
-                SenderIdentity.is_warmup_pool_enabled == True,
-                SenderIdentity.warm_up_status.in_(["active", "warming", "warm"]),
             )
         )
         senders = result.scalars().all()
@@ -177,6 +183,10 @@ class WarmupService:
 
         def _do_imap_sync():
             nonlocal rescued_count, opened_count, replied_count
+            is_warmup_active = bool(
+                sender.is_warmup_pool_enabled
+                and sender.warm_up_status in ("active", "warming", "warm")
+            )
             conn = None
             try:
                 conn = imaplib.IMAP4_SSL(sender.imap_host, sender.imap_port or 993, timeout=30)
@@ -194,8 +204,8 @@ class WarmupService:
                         target_spam_folder = candidate
                         break
 
-                # ── 1. Check Spam Folder (Rescue Operation) ──
-                if target_spam_folder:
+                # ── 1. Check Spam Folder (Rescue Operation — warmup pool only) ──
+                if is_warmup_active and target_spam_folder:
                     try:
                         res, _ = conn.select(f'"{target_spam_folder}"')
                         if res == "OK":
@@ -220,33 +230,34 @@ class WarmupService:
                 # ── 2. Check INBOX (Mark Read, Star, and Reply) ──
                 res, _ = conn.select("INBOX")
                 if res == "OK":
-                    s_res, msg_nums = conn.search(None, 'HEADER X-GTMR-Warmup "" UNSEEN')
-                    if s_res != "OK" or not msg_nums[0]:
-                        s_res, msg_nums = conn.search(None, 'SUBJECT "GTMR-WU" UNSEEN')
+                    if is_warmup_active:
+                        s_res, msg_nums = conn.search(None, 'HEADER X-GTMR-Warmup "" UNSEEN')
+                        if s_res != "OK" or not msg_nums[0]:
+                            s_res, msg_nums = conn.search(None, 'SUBJECT "GTMR-WU" UNSEEN')
 
-                    if s_res == "OK" and msg_nums[0]:
-                        for num in msg_nums[0].split()[:15]:  # Limit batch
-                            f_res, data = conn.fetch(num, "(RFC822)")
-                            if f_res == "OK" and data and len(data) > 0 and isinstance(data[0], tuple):
-                                raw_email = data[0][1]
-                                msg = email.message_from_bytes(raw_email)
+                        if s_res == "OK" and msg_nums[0]:
+                            for num in msg_nums[0].split()[:15]:  # Limit batch
+                                f_res, data = conn.fetch(num, "(RFC822)")
+                                if f_res == "OK" and data and len(data) > 0 and isinstance(data[0], tuple):
+                                    raw_email = data[0][1]
+                                    msg = email.message_from_bytes(raw_email)
 
-                                token = msg.get("X-GTMR-Warmup", "")
-                                msg_id = msg.get("Message-ID", "")
-                                from_addr = msg.get("From", "")
-                                subject = msg.get("Subject", "")
+                                    token = msg.get("X-GTMR-Warmup", "")
+                                    msg_id = msg.get("Message-ID", "")
+                                    from_addr = msg.get("From", "")
+                                    subject = msg.get("Subject", "")
 
-                                # Mark as Read (\Seen) and Flagged (Important)
-                                conn.store(num, "+FLAGS", "(\\Seen \\Flagged)")
-                                opened_count += 1
+                                    # Mark as Read (\Seen) and Flagged (Important)
+                                    conn.store(num, "+FLAGS", "(\\Seen \\Flagged)")
+                                    opened_count += 1
 
-                                 # Check reply probability
-                                reply_prob = sender.warmup_reply_rate or 40
-                                if random.randint(1, 100) <= reply_prob and token:
-                                    # Queue immediate or synchronous reply
-                                    success = cls._send_warmup_reply_sync(sender, from_addr, subject, msg_id, token)
-                                    if success:
-                                        replied_count += 1
+                                    # Check reply probability
+                                    reply_prob = sender.warmup_reply_rate or 40
+                                    if random.randint(1, 100) <= reply_prob and token:
+                                        # Queue immediate or synchronous reply
+                                        success = cls._send_warmup_reply_sync(sender, from_addr, subject, msg_id, token)
+                                        if success:
+                                            replied_count += 1
 
                     # Phase 5: Scan INBOX for unread or recent async MAILER-DAEMON / postmaster bounce DSNs
                     # (Include SINCE 2d ago so already-opened bounce notices are still synced cleanly)
@@ -277,20 +288,29 @@ class WarmupService:
                             logger.debug(f"DSN scan note for {sender.email}: {dsn_err}")
 
                     # Standalone Reply Detection: PEEK headers for In-Reply-To / References without altering \Unseen flags
-                    try:
-                        r_res, r_nums = conn.search(None, 'HEADER In-Reply-To "" UNSEEN')
-                        if r_res == "OK" and r_nums[0]:
-                            for r_num in r_nums[0].split()[:25]:
-                                fp_res, rp_data = conn.fetch(
-                                    r_num,
-                                    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT IN-REPLY-TO REFERENCES AUTO-SUBMITTED X-GTMR-WARMUP)])",
-                                )
-                                if fp_res == "OK" and rp_data and isinstance(rp_data[0], tuple):
-                                    parsed_reply = cls._parse_inbound_reply_headers(rp_data[0][1], sender.email)
-                                    if parsed_reply:
-                                        detected_replies.append(parsed_reply)
-                    except Exception as rep_err:
-                        logger.debug(f"Reply scan note for {sender.email}: {rep_err}")
+                    # Scan both UNSEEN and recent (SINCE 2d ago) so already-opened replies in Gmail are never missed
+                    seen_reply_nums = set()
+                    for rep_query in (
+                        'HEADER In-Reply-To "" UNSEEN',
+                        f'HEADER In-Reply-To "" SINCE {_since_str}',
+                    ):
+                        try:
+                            r_res, r_nums = conn.search(None, rep_query)
+                            if r_res == "OK" and r_nums[0]:
+                                for r_num in r_nums[0].split()[-25:]:
+                                    if r_num in seen_reply_nums:
+                                        continue
+                                    seen_reply_nums.add(r_num)
+                                    fp_res, rp_data = conn.fetch(
+                                        r_num,
+                                        "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES AUTO-SUBMITTED X-GTMR-WARMUP)])",
+                                    )
+                                    if fp_res == "OK" and rp_data and isinstance(rp_data[0], tuple):
+                                        parsed_reply = cls._parse_inbound_reply_headers(rp_data[0][1], sender.email)
+                                        if parsed_reply:
+                                            detected_replies.append(parsed_reply)
+                        except Exception as rep_err:
+                            logger.debug(f"Reply scan note for {sender.email}: {rep_err}")
             finally:
                 if conn:
                     try:
@@ -475,7 +495,7 @@ class WarmupService:
     @staticmethod
     def _parse_inbound_reply_headers(raw_header_bytes: bytes, sender_email: str) -> Optional[Dict[str, Any]]:
         """Parse email headers for genuine human replies matching In-Reply-To/References."""
-        from email.utils import parseaddr
+        from email.utils import parseaddr, parsedate_to_datetime
         msg = email.message_from_bytes(raw_header_bytes)
         if msg.get("X-GTMR-Warmup"):
             return None
@@ -498,9 +518,22 @@ class WarmupService:
         if not ref_ids:
             return None
 
+        date_iso = ""
+        raw_date = (msg.get("Date") or "").strip()
+        if raw_date:
+            try:
+                dt = parsedate_to_datetime(raw_date)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                date_iso = dt.astimezone(timezone.utc).isoformat()
+            except Exception:
+                date_iso = ""
+
         return {
             "from_email": from_email,
             "subject": (msg.get("Subject") or "").strip(),
+            "message_id": (msg.get("Message-ID") or "").strip(),
+            "date_iso": date_iso,
             "ref_ids": list(ref_ids),
         }
 
@@ -542,10 +575,31 @@ class WarmupService:
 
         now = datetime.now(timezone.utc)
         meta = dict(matched_job.metadata_ or {})
-        already_recorded = bool(meta.get("replied"))
+        reply_msg_id = (reply_info.get("message_id") or "").strip()
+        seen_msg_ids = list(meta.get("replied_message_ids") or [])
+
+        is_legacy_first_without_ids = bool(meta.get("replied")) and ("replied_message_ids" not in meta)
+        is_legacy_prior_reply = False
+        if is_legacy_first_without_ids and reply_msg_id and meta.get("replied_at") and reply_info.get("date_iso"):
+            try:
+                rep_at = datetime.fromisoformat(str(meta["replied_at"]).replace("Z", "+00:00"))
+                msg_dt = datetime.fromisoformat(str(reply_info["date_iso"]).replace("Z", "+00:00"))
+                is_legacy_prior_reply = msg_dt <= rep_at
+            except Exception:
+                is_legacy_prior_reply = False
+
+        if reply_msg_id:
+            already_recorded = (reply_msg_id in seen_msg_ids) or is_legacy_prior_reply
+            if reply_msg_id not in seen_msg_ids:
+                seen_msg_ids.append(reply_msg_id)
+                meta["replied_message_ids"] = seen_msg_ids[-50:]
+        else:
+            already_recorded = bool(meta.get("replied"))
+
         meta["replied"] = True
         meta["replied_at"] = now.isoformat()
         matched_job.metadata_ = meta
+        flag_modified(matched_job, "metadata_")
 
         leads = (await db.execute(
             select(LocalLead).where(
@@ -558,13 +612,16 @@ class WarmupService:
             ld.replied_at = ld.replied_at or now
 
         if not already_recorded:
+            ev_data = {"source": "imap_reply", "from_email": from_email}
+            if reply_msg_id:
+                ev_data["message_id"] = reply_msg_id
             db.add(EmailTrackingEvent(
                 client_id=matched_job.client_id,
                 send_job_id=matched_job.id,
                 email_draft_id=matched_job.email_draft_id,
                 record_id=matched_job.record_id,
                 event_type="reply",
-                event_data={"source": "imap_reply", "from_email": from_email},
+                event_data=ev_data,
             ))
 
         await db.flush()

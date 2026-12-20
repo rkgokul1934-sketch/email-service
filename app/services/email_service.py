@@ -940,11 +940,13 @@ class EmailService:
                     if k is None:
                         continue
                     if k not in tracking_map:
-                        tracking_map[k] = {"opens": 0, "clicks": 0, "bounces": 0, "unsubscribes": 0}
+                        tracking_map[k] = {"opens": 0, "clicks": 0, "replies": 0, "bounces": 0, "unsubscribes": 0}
                     if row.event_type == "open":
                         tracking_map[k]["opens"] = row.cnt
                     elif row.event_type == "click":
                         tracking_map[k]["clicks"] = row.cnt
+                    elif row.event_type == "reply":
+                        tracking_map[k]["replies"] = row.cnt
                     elif row.event_type in ("bounce", "hard_bounce", "soft_bounce"):
                         tracking_map[k]["bounces"] += row.cnt
                     elif row.event_type == "unsubscribe":
@@ -994,6 +996,10 @@ class EmailService:
                 "tracking_pixel_base_url": d.ai_metadata.get("tracking_pixel_base_url") if isinstance(d.ai_metadata, dict) else None,
                 "opens": job_tracking.get("opens", 0),
                 "clicks": job_tracking.get("clicks", 0),
+                "replies": max(
+                    job_tracking.get("replies", 0),
+                    1 if job and isinstance(getattr(job, "metadata_", None), dict) and job.metadata_.get("replied") else 0,
+                ),
                 "bounces": job_tracking.get("bounces", 0),
                 "unsubscribes": job_tracking.get("unsubscribes", 0),
                 "visitor_location": (job.metadata_.get("visitor_location") if job and getattr(job, "metadata_", None) and isinstance(job.metadata_, dict) else None),
@@ -1025,6 +1031,7 @@ class EmailService:
 
         total_opens = 0
         total_clicks = 0
+        total_replies = 0
         total_bounces = 0
         
         agg_q = select(
@@ -1047,6 +1054,8 @@ class EmailService:
                 total_opens = row.cnt
             elif row.event_type == "click":
                 total_clicks = row.cnt
+            elif row.event_type == "reply":
+                total_replies = row.cnt
             elif row.event_type in ("bounce", "hard_bounce", "soft_bounce"):
                 total_bounces += row.cnt
 
@@ -1075,9 +1084,11 @@ class EmailService:
                 "total_queued": 0,
                 "total_opens": total_opens,
                 "total_clicks": total_clicks,
+                "total_replies": total_replies,
                 "total_bounces": total_bounces,
                 "open_rate": min(100.0, round(total_opens / rate_denom * 100, 1)) if rate_denom > 0 else 0.0,
                 "click_rate": min(100.0, round(total_clicks / rate_denom * 100, 1)) if rate_denom > 0 else 0.0,
+                "reply_rate": min(100.0, round(total_replies / rate_denom * 100, 1)) if rate_denom > 0 else 0.0,
                 "bounce_rate": min(100.0, round(total_bounces / rate_denom * 100, 1)) if rate_denom > 0 else 0.0,
             }
         }
