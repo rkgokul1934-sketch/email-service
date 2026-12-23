@@ -17,7 +17,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, List
+from typing import Any, Optional, Dict, List
 
 import redis.asyncio as aioredis
 from sqlalchemy import select, func
@@ -93,6 +93,21 @@ class EmailQueueService:
         if client_id:
             await r.hincrby(f"{STATS_KEY}:{client_id}", "total_enqueued", 1)
         logger.info(f"Email queue: enqueued record={record_id[:8]} type={email_type} priority={priority}")
+
+    @classmethod
+    async def enqueue_if_idle(
+        cls, record_id: str, project_id: str, client_id: str,
+        email_type: str = "cold_outreach", priority: int = 0,
+    ) -> bool:
+        """Enqueue a record only if it is not already queued or actively processing."""
+        r = await cls.get_redis()
+        if await r.sismember(PROCESSING_KEY, record_id):
+            return False
+        queue_items = await r.zrange(QUEUE_KEY, 0, -1)
+        if any(record_id in raw for raw in queue_items):
+            return False
+        await cls.enqueue(record_id, project_id, client_id, email_type, priority)
+        return True
 
     @classmethod
     async def dequeue(cls) -> Optional[dict]:
@@ -192,10 +207,11 @@ class EmailQueueService:
         try:
             projects = [] if getattr(settings, "STANDALONE_MODE", True) else await gtmr_client.get_projects(token)
             if not projects:
-                # Standalone mode: scan LocalLead rows, skipping replied & suppressed contacts
+                # Standalone mode: scan LocalLead rows, skipping normal replied & suppressed contacts
+                # (except leads with pending soft-negative closure or re-engagement states)
                 from app.models.local_lead import LocalLead
                 async with AsyncSessionFactory() as local_db:
-                    q = select(LocalLead).where(LocalLead.replied == False)
+                    q = select(LocalLead)
                     if client_id:
                         try:
                             q = q.where(LocalLead.client_id == uuid.UUID(client_id))
@@ -205,6 +221,10 @@ class EmailQueueService:
                         q.order_by(LocalLead.created_at.desc()).limit(200)
                     )).scalars().all()
                     for ld in leads:
+                        neg_state = (ld.custom_fields or {}).get("_neg_followup_state") if isinstance(ld.custom_fields, dict) else None
+                        neg_stage = neg_state.get("stage") if isinstance(neg_state, dict) else None
+                        if ld.replied and neg_stage not in ("closure_pending", "reengaged_pending"):
+                            continue
                         is_sup = (await local_db.execute(
                             select(EmailSuppression.id).where(
                                 EmailSuppression.client_id == ld.client_id,
@@ -216,15 +236,20 @@ class EmailQueueService:
                         has_draft = (await local_db.execute(
                             select(EmailDraft.id).where(EmailDraft.record_id == ld.id).limit(1)
                         )).scalar_one_or_none()
-                        if has_draft:
-                            continue
+                        if not has_draft:
+                            email_type, priority = ("cold_outreach", 1)
+                        else:
+                            decision = await cls._evaluate_standalone_followup(local_db, ld)
+                            if not decision:
+                                continue
+                            email_type, priority = decision
                         rid = str(ld.id)
                         if await r.sismember(PROCESSING_KEY, rid):
                             continue
                         queue_items = await r.zrange(QUEUE_KEY, 0, -1)
                         if any(rid in item for item in queue_items):
                             continue
-                        await cls.enqueue(rid, str(ld.project_id), str(ld.client_id), "cold_outreach", 1)
+                        await cls.enqueue(rid, str(ld.project_id), str(ld.client_id), email_type, priority)
                         enqueued += 1
                 await r.hset(STATS_KEY, "last_scan", datetime.now(timezone.utc).isoformat())
                 return enqueued
@@ -275,6 +300,111 @@ class EmailQueueService:
         await r.hset(STATS_KEY, "last_scan", datetime.now(timezone.utc).isoformat())
         logger.info(f"Email scan complete: enqueued {enqueued} leads")
         return enqueued
+
+    @classmethod
+    async def _evaluate_standalone_followup(cls, db: AsyncSession, lead: Any) -> Optional[tuple]:
+        """Determine whether a LocalLead with existing drafts is due for an automatic follow_up or re_engagement."""
+        from app.api.policy import get_effective_policy
+        from app.models.email_send_job import EmailSendJob
+
+        emails = (await db.execute(
+            select(EmailDraft)
+            .where(EmailDraft.record_id == lead.id, EmailDraft.client_id == lead.client_id)
+            .order_by(EmailDraft.version.desc())
+        )).scalars().all()
+        if not emails:
+            return ("cold_outreach", 1)
+
+        last_email = emails[0]
+        if last_email.status != "sent":
+            return None
+
+        last_sent_at = last_email.sent_at
+        if not last_sent_at:
+            job = (await db.execute(
+                select(EmailSendJob)
+                .where(EmailSendJob.email_draft_id == last_email.id, EmailSendJob.status == "sent")
+                .order_by(EmailSendJob.sent_at.desc())
+                .limit(1)
+            )).scalar_one_or_none()
+            last_sent_at = job.sent_at if job else None
+        if not last_sent_at:
+            return None
+
+        if last_sent_at.tzinfo is None:
+            last_sent_at = last_sent_at.replace(tzinfo=timezone.utc)
+        days_since_sent = (datetime.now(timezone.utc) - last_sent_at).total_seconds() / 86400.0
+
+        policy = await get_effective_policy(
+            str(lead.client_id), str(lead.project_id) if lead.project_id else None, db=db
+        )
+        guardrails = policy.get("deliverability_guardrails") or {}
+        fua = policy.get("follow_up_automation") or {}
+
+        neg_state = (
+            lead.custom_fields.get("_neg_followup_state")
+            if isinstance(getattr(lead, "custom_fields", None), dict)
+            else None
+        )
+        neg_stage = neg_state.get("stage") if isinstance(neg_state, dict) else None
+        is_special_followup = neg_stage in ("closure_pending", "reengaged_pending")
+
+        events = (await db.execute(
+            select(EmailTrackingEvent.event_type)
+            .where(EmailTrackingEvent.email_draft_id == last_email.id)
+        )).scalars().all()
+        event_types = set(events)
+
+        if is_special_followup:
+            if event_types & {"bounce", "hard_bounce"}:
+                return None
+            if neg_stage == "closure_pending" and not fua.get("negative_closure_enabled", True):
+                return None
+            if neg_stage == "reengaged_pending":
+                trig = neg_state.get("trigger") if isinstance(neg_state, dict) else ""
+                if trig == "click" and not fua.get("reengage_on_click", True):
+                    return None
+                if trig == "reply" and not fua.get("reengage_on_positive_reply", True):
+                    return None
+            return ("follow_up", 18 if neg_stage == "reengaged_pending" else 12)
+
+        if not fua.get("enabled", True):
+            return None
+
+        if not guardrails.get("stop_on_reply", True) is False and getattr(lead, "replied", False):
+            return None
+
+        max_follow_ups = int(guardrails.get("max_follow_ups", 3) or 3)
+        follow_up_cnt = sum(1 for e in emails if e.email_type in ("follow_up", "re_engagement"))
+        if (max_follow_ups > 0 and follow_up_cnt >= max_follow_ups) or len(emails) >= DEFAULT_CONFIG["max_emails_per_lead"]:
+            return None
+
+        if event_types & {"reply", "unsubscribe", "bounce", "hard_bounce"}:
+            return None
+
+        click_days = float(fua.get("after_click_days", 1.0))
+        no_open_days = float(fua.get("after_no_open_days", DEFAULT_CONFIG["follow_up_after_no_open_days"]))
+        open_days = float(fua.get("after_open_days", DEFAULT_CONFIG["follow_up_after_open_days"]))
+        re_engage_days = float(fua.get("re_engagement_days", DEFAULT_CONFIG["re_engagement_after_days"]))
+
+        fit_score = 5
+        if isinstance(getattr(lead, "custom_fields", None), dict):
+            summary = lead.custom_fields.get("_soul_summary")
+            if isinstance(summary, dict) and summary.get("fit_score") is not None:
+                try:
+                    fit_score = int(summary["fit_score"])
+                except (TypeError, ValueError):
+                    pass
+
+        if days_since_sent >= re_engage_days:
+            return ("re_engagement", cls._calculate_priority(fit_score, event_types, "re_engagement"))
+        if "click" in event_types and days_since_sent >= click_days:
+            return ("follow_up", cls._calculate_priority(fit_score, event_types, "follow_up"))
+        if "open" in event_types and days_since_sent >= open_days:
+            return ("follow_up", cls._calculate_priority(fit_score, event_types, "follow_up"))
+        if "open" not in event_types and days_since_sent >= no_open_days:
+            return ("follow_up", cls._calculate_priority(fit_score, event_types, "follow_up"))
+        return None
 
     @classmethod
     async def _evaluate_lead(

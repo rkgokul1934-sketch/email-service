@@ -225,6 +225,7 @@ export async function renderEmails(container) {
                       <div class="actions-row">
                         <button class="btn btn-xs" data-act="view" data-id="${esc(e.id)}">View/Edit</button>
                         <button class="btn btn-xs btn-success" data-act="approve" data-id="${esc(e.id)}">Approve</button>
+                        ${e.status === "sent" ? `<button class="btn btn-xs btn-primary" data-act="followup" data-id="${esc(e.id)}" title="Generate AI follow-up email for this lead">+ Follow-Up</button>` : ""}
                         <button class="btn btn-xs btn-warning" data-act="regen" data-id="${esc(e.id)}">Regen</button>
                         <button class="btn btn-xs btn-danger" data-act="del" data-id="${esc(e.id)}">Del</button>
                       </div>
@@ -244,6 +245,7 @@ export async function renderEmails(container) {
         btn.onclick = async () => {
           if (act === "view") openDraftModal(item);
           if (act === "approve") await changeStatus(id, "approved");
+          if (act === "followup") await generateFollowUp(item, btn);
           if (act === "regen") await regenerateEmail(item);
           if (act === "del") await deleteEmail(id);
         };
@@ -408,6 +410,33 @@ export async function renderEmails(container) {
       loadEmails();
     } catch (err) {
       toast(err.message, "error");
+    }
+  }
+
+  async function generateFollowUp(item, btn) {
+    const pid = item?.project_id || state.projectId || "00000000-0000-0000-0000-000000000000";
+    const rid = item?.record_id;
+    if (!rid) return toast("Missing lead record ID on this draft", "error");
+    const origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Generating…";
+    try {
+      const res = await apiFetch(`/api/emails/projects/${pid}/records/${rid}/emails`, {
+        method: "POST",
+        body: {
+          email_type: "follow_up",
+          tone: item.tone || "professional",
+          include_website_content: true,
+          include_activity_notes: true,
+        },
+      });
+      const draft = res.email || res;
+      toast(`Follow-up draft created (v${draft.version ?? ""})!`, "success");
+      await loadEmails();
+    } catch (err) {
+      toast(err.message, "error");
+      btn.disabled = false;
+      btn.textContent = origLabel;
     }
   }
 

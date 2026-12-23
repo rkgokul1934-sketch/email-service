@@ -143,7 +143,12 @@ async def upsert_local_lead(
             existing.timezone = timezone_str.strip()
         if custom_fields:
             merged = dict(existing.custom_fields or {})
+            old_site = str(merged.get("website") or "").strip().lower()
             merged.update(custom_fields)
+            new_site = str(merged.get("website") or "").strip().lower()
+            if new_site and new_site != old_site:
+                merged.pop("_website_audit", None)
+                merged.pop("_soul_summary", None)
             existing.custom_fields = merged
         await db.flush()
         return existing
@@ -180,13 +185,83 @@ async def list_leads(
     return {"leads": [_lead_to_dict(l) for l in leads], "total": len(leads)}
 
 
+_AUTO_ANALYZE_SEMAPHORE = asyncio.Semaphore(2)
+_AUTO_ANALYZE_TASKS: set = set()
+
+
+async def _analyze_uploaded_leads_bg(
+    client_id: UUID,
+    lead_ids: List[UUID],
+    session_factory: Any = None,
+) -> int:
+    """Background task: analyze websites for newly uploaded leads and cache _website_audit."""
+    from app.database import AsyncSessionFactory
+    from app.services.lead_website_analyzer import LeadWebsiteAnalyzer
+    from app.services.soul_service import SoulService
+
+    unique_ids = list(dict.fromkeys(lead_ids))
+    if not unique_ids:
+        return 0
+
+    sf = session_factory or AsyncSessionFactory
+    analyzed_count = 0
+    try:
+        async with sf() as bg_db:
+            soul = await SoulService.resolve_standalone_soul(bg_db, client_id)
+
+        async def _run_one(lid: UUID) -> bool:
+            async with _AUTO_ANALYZE_SEMAPHORE:
+                async with sf() as one_db:
+                    ld = (await one_db.execute(
+                        select(LocalLead).where(LocalLead.id == lid, LocalLead.client_id == client_id)
+                    )).scalar_one_or_none()
+                    if not ld:
+                        return False
+                    await LeadWebsiteAnalyzer.ensure_lead_audit(one_db, ld, soul=soul, force=False)
+                    await one_db.commit()
+                    return True
+
+        results = await asyncio.gather(*(_run_one(lid) for lid in unique_ids), return_exceptions=True)
+        analyzed_count = sum(1 for r in results if r is True)
+    except Exception:
+        pass
+    return analyzed_count
+
+
+def _schedule_uploaded_lead_analysis(client_id: UUID, leads: List[LocalLead]) -> bool:
+    """Fire background website analysis on live server without blocking upload HTTP responses."""
+    from app.services.email_queue_service import EmailQueueService
+    from app.services.email_sender_service import EmailSenderService
+
+    if not leads or not (EmailQueueService._running or EmailSenderService._running):
+        return False
+
+    need_ids = [
+        ld.id for ld in leads
+        if not (isinstance((ld.custom_fields or {}).get("_website_audit"), dict)
+                and (ld.custom_fields or {}).get("_website_audit", {}).get("analyzed_at"))
+    ]
+    if not need_ids:
+        return False
+
+    try:
+        task = asyncio.create_task(_analyze_uploaded_leads_bg(client_id, need_ids))
+        _AUTO_ANALYZE_TASKS.add(task)
+        task.add_done_callback(_AUTO_ANALYZE_TASKS.discard)
+        return True
+    except RuntimeError:
+        return False
+
+
 async def _enqueue_leads_for_generation(db: AsyncSession, leads: List[LocalLead]) -> int:
-    """Commit newly saved leads and enqueue eligible ones into AI generation queue."""
+    """Commit newly saved leads, auto-analyze their websites, and enqueue eligible ones into AI generation queue."""
     from app.config import settings
     from app.models.email_draft import EmailDraft
     from app.services.email_queue_service import EmailQueueService, PROCESSING_KEY, QUEUE_KEY
 
     await db.commit()
+    if leads:
+        _schedule_uploaded_lead_analysis(leads[0].client_id, leads)
     if not settings.EMAIL_QUEUE_ENABLED or not leads:
         return 0
 

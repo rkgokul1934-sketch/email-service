@@ -2,7 +2,7 @@
 import asyncio
 import unittest
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock, patch
 
@@ -1514,6 +1514,705 @@ class TestStandaloneMode(unittest.TestCase):
                     self.assertEqual(txt, "refreshed")
 
         asyncio.run(_check_prompt_and_cache())
+
+    def test_standalone_auto_followups_threading_and_no_thanks_optout(self):
+        from app.core.local_redis import LocalMemoryRedis
+        from app.models.email_suppression import EmailSuppression
+        from app.models.email_tracking_event import EmailTrackingEvent
+        from app.services.email_queue_service import EmailQueueService
+
+        mem_r = LocalMemoryRedis()
+        proj_id = uuid.uuid4()
+        sender_id = uuid.uuid4()
+        lead_due_id = uuid.uuid4()
+        lead_wait_id = uuid.uuid4()
+        lead_optout_id = uuid.uuid4()
+
+        # 1. Verify "No Thanks" opt-out parser ignores quoted footer text on a positive reply
+        pos_raw = (
+            b"Yes, let's schedule a call tomorrow.\r\n\r\n"
+            b"On Sun, Dec 20, 2026 Selva wrote:\r\n"
+            b"> If this isn't relevant right now, just reply \"No Thanks\".\r\n"
+        )
+        pos_top = WarmupService._extract_reply_top_text(pos_raw)
+        self.assertIn("schedule a call", pos_top.lower())
+        self.assertFalse(WarmupService._is_opt_out_reply_text(pos_top))
+
+        opt_raw = (
+            b"No Thanks, we handle this in-house.\r\n\r\n"
+            b"On Sun, Dec 20, 2026 Selva wrote:\r\n"
+            b"> Hi team,\r\n"
+        )
+        opt_top = WarmupService._extract_reply_top_text(opt_raw)
+        self.assertTrue(WarmupService._is_opt_out_reply_text(opt_top))
+        self.assertFalse(WarmupService._is_hard_opt_out_reply_text(opt_top))
+        self.assertTrue(WarmupService._is_hard_opt_out_reply_text("Unsubscribe, stop emailing me"))
+
+        # Verify real Gmail CRLF multipart + wrapped 2-line "On ... wrote:" + negative comments ("Not interested", "No interested", "already using")
+        gmail_neg_raw = (
+            b"--0000000000000dbaa40663226bb4\r\n"
+            b'Content-Type: text/plain; charset="UTF-8"\r\n'
+            b"Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+            b"No interested\r\n\r\n"
+            b"On Sun, 20 Dec, 2026, 12:13 pm Selva | Annular Technologies, <\r\n"
+            b"testemail@annulartek.com> wrote:\r\n\r\n"
+            b"> Hi rajan,\r\n"
+        )
+        gmail_top = WarmupService._extract_reply_top_text(gmail_neg_raw)
+        self.assertEqual(gmail_top, "No interested")
+        self.assertTrue(WarmupService._is_opt_out_reply_text(gmail_top))
+        for neg_phrase in ("Not interested", "We are already using another vendor", "Wrong person, stop emailing", "No budget right now"):
+            self.assertTrue(WarmupService._is_opt_out_reply_text(neg_phrase), msg=f"Should detect negative: {neg_phrase}")
+
+        async def _run():
+            now = datetime.now(timezone.utc)
+            async with self.SessionLocal() as db:
+                sender = SenderIdentity(
+                    id=sender_id, client_id=self.client_id,
+                    email="selva@annulartek.com", domain="annulartek.com",
+                    display_name="Selva | Annular Technologies",
+                    smtp_host="smtp.annulartek.com", smtp_username="selva@annulartek.com",
+                    smtp_password_encrypted="enc", is_verified=True, is_active=True,
+                )
+                db.add(sender)
+                db.add(LocalLead(id=lead_due_id, client_id=self.client_id, project_id=proj_id, email="due@acme.com", name="Due Lead"))
+                db.add(LocalLead(id=lead_wait_id, client_id=self.client_id, project_id=proj_id, email="wait@acme.com", name="Wait Lead"))
+                db.add(LocalLead(id=lead_optout_id, client_id=self.client_id, project_id=proj_id, email="nothanks@acme.com", name="No Thanks Lead"))
+
+                # Sent 3.5 days ago with no reply → due for automatic follow_up
+                d_due = uuid.uuid4()
+                db.add(EmailDraft(
+                    id=d_due, client_id=self.client_id, project_id=proj_id, record_id=lead_due_id,
+                    version=1, email_type="cold_outreach", subject="Modern AI platform for Acme",
+                    body="Hi Due,\n\nEmail 1 body.", status="sent",
+                    sent_at=(now - timedelta(days=3, hours=12)).replace(tzinfo=None),
+                    sender_id=sender_id,
+                ))
+                db.add(EmailSendJob(
+                    client_id=self.client_id, email_draft_id=d_due, sender_id=sender_id,
+                    record_id=lead_due_id, project_id=proj_id, recipient_email="due@acme.com",
+                    status="sent", sent_at=now - timedelta(days=3, hours=12),
+                    smtp_response={"success": True, "message_id": "<orig-due@annulartek.com>"},
+                ))
+
+                # Sent 1 day ago (unopened) → NOT due yet
+                d_wait = uuid.uuid4()
+                db.add(EmailDraft(
+                    id=d_wait, client_id=self.client_id, project_id=proj_id, record_id=lead_wait_id,
+                    version=1, email_type="cold_outreach", subject="Wait subject",
+                    body="Hi Wait,\n\nEmail 1.", status="sent",
+                    sent_at=(now - timedelta(days=1)).replace(tzinfo=None),
+                    sender_id=sender_id,
+                ))
+
+                # Opt-out lead sent earlier → replies "No Thanks"
+                d_opt = uuid.uuid4()
+                db.add(EmailDraft(
+                    id=d_opt, client_id=self.client_id, project_id=proj_id, record_id=lead_optout_id,
+                    version=1, email_type="cold_outreach", subject="Optout test",
+                    body="Hi,\n\nBody.", status="sent",
+                    sent_at=(now - timedelta(days=4)).replace(tzinfo=None),
+                    sender_id=sender_id,
+                ))
+                db.add(EmailSendJob(
+                    client_id=self.client_id, email_draft_id=d_opt, sender_id=sender_id,
+                    record_id=lead_optout_id, project_id=proj_id, recipient_email="nothanks@acme.com",
+                    status="sent", sent_at=now - timedelta(days=4),
+                    smtp_response={"success": True, "message_id": "<orig-opt@annulartek.com>"},
+                ))
+                await db.commit()
+
+                # Process hard opt-out inbound reply → suppresses immediately + emits unsubscribe
+                await WarmupService.process_inbound_reply(db, sender, {
+                    "from_email": "nothanks@acme.com",
+                    "subject": "Re: Optout test",
+                    "message_id": "<opt-reply-1@acme.com>",
+                    "ref_ids": ["<orig-opt@annulartek.com>"],
+                    "is_opt_out": True,
+                    "reply_snippet": "Unsubscribe, stop emailing me",
+                })
+                await db.commit()
+
+                sup = (await db.execute(
+                    select(EmailSuppression).where(EmailSuppression.email == "nothanks@acme.com")
+                )).scalar_one_or_none()
+                self.assertIsNotNone(sup)
+                self.assertEqual(sup.reason, "unsubscribe")
+
+                opt_ev = (await db.execute(
+                    select(EmailTrackingEvent).where(EmailTrackingEvent.record_id == lead_optout_id)
+                )).scalar_one()
+                self.assertEqual(opt_ev.event_type, "unsubscribe")
+
+            # Standalone scanner enqueues ONLY lead_due_id with follow_up
+            with patch("app.services.email_queue_service.AsyncSessionFactory", self.SessionLocal), \
+                 patch.object(EmailQueueService, "get_redis", new=AsyncMock(return_value=mem_r)):
+                enq = await EmailQueueService.scan_for_eligible(client_id=str(self.client_id))
+                self.assertEqual(enq, 1)
+                q_item = await EmailQueueService.dequeue()
+                self.assertEqual(q_item["record_id"], str(lead_due_id))
+                self.assertEqual(q_item["email_type"], "follow_up")
+
+            # Follow-up send attaches In-Reply-To, References, and Re: original subject
+            captured = {}
+
+            def _fake_smtp(sender, recipient_email, subject, html_body, plain_body="", attachments=None, **kwargs):
+                captured["subject"] = subject
+                captured["in_reply_to"] = kwargs.get("in_reply_to")
+                captured["references"] = kwargs.get("references")
+                return {"success": True, "message_id": "<fu-due@annulartek.com>", "attachments_count": 0}
+
+            async with self.SessionLocal() as db:
+                fu_draft_id = uuid.uuid4()
+                db.add(EmailDraft(
+                    id=fu_draft_id, client_id=self.client_id, project_id=proj_id, record_id=lead_due_id,
+                    version=2, email_type="follow_up", subject="Quick check-in",
+                    body="Hi Due,\n\nFollowing up on my note.\n\nBest regards,\nSelva", status="approved",
+                    sender_id=sender_id, context_snapshot={"standalone": True},
+                ))
+                db.add(EmailSendJob(
+                    client_id=self.client_id, email_draft_id=fu_draft_id, sender_id=sender_id,
+                    record_id=lead_due_id, project_id=proj_id, recipient_email="due@acme.com",
+                    status="queued",
+                ))
+                await db.commit()
+
+            with patch("app.services.email_sender_service.AsyncSessionFactory", self.SessionLocal), \
+                 patch.object(EmailSenderService, "get_redis", new=AsyncMock(return_value=mem_r)), \
+                 patch.object(EmailSenderService, "_get_policy", new=AsyncMock(return_value={"tracking": {"open_tracking": False, "click_tracking": False}})), \
+                 patch.object(EmailSenderService, "_check_rate_limits", new=AsyncMock(return_value=None)), \
+                 patch.object(EmailSenderService, "_send_smtp", side_effect=_fake_smtp):
+                await EmailSenderService.process_one()
+                self.assertEqual(captured["subject"], "Re: Modern AI platform for Acme")
+                self.assertEqual(captured["in_reply_to"], "<orig-due@annulartek.com>")
+                self.assertEqual(captured["references"], "<orig-due@annulartek.com>")
+
+        asyncio.run(_run())
+
+    def test_soft_negative_closure_stop_and_reengage(self):
+        """Soft negative -> 1 closing follow-up -> stop -> ignore open -> re-engage on click or positive reply."""
+        from unittest.mock import patch, AsyncMock
+        from app.api.tracking import record_tracking_event
+        from app.core.local_redis import create_redis_client
+        from app.models.email_draft import EmailDraft
+        from app.models.email_send_job import EmailSendJob
+        from app.models.email_suppression import EmailSuppression
+        from app.models.local_lead import LocalLead
+        from app.models.sender_identity import SenderIdentity
+        from app.services.email_queue_service import EmailQueueService
+        from app.services.email_sender_service import EmailSenderService
+        from app.services.email_service import EmailService
+        from app.services.warmup_service import WarmupService
+
+        async def _run():
+            mem_r = create_redis_client("memory://test-neg-reengage")
+            await mem_r.delete("gtmr:email_queue", "gtmr:email_processing")
+            now = datetime.now(timezone.utc)
+            proj_id = uuid.uuid4()
+            sender_id = uuid.uuid4()
+            lead_id = uuid.uuid4()
+            d1_id = uuid.uuid4()
+            j1_id = uuid.uuid4()
+            tid_1 = uuid.uuid4()
+
+            async with self.SessionLocal() as db:
+                sender = SenderIdentity(
+                    id=sender_id, client_id=self.client_id,
+                    email="rex@annulartek.com", domain="annulartek.com",
+                    display_name="Rex | Annular Technologies",
+                    smtp_host="smtp.annulartek.com", smtp_username="rex@annulartek.com",
+                    smtp_password_encrypted="enc", is_verified=True, is_active=True,
+                )
+                db.add(sender)
+                db.add(LocalLead(
+                    id=lead_id, client_id=self.client_id, project_id=proj_id,
+                    email="softneg@acme.com", name="Alex", company_name="Acme",
+                ))
+                db.add(EmailDraft(
+                    id=d1_id, client_id=self.client_id, project_id=proj_id, record_id=lead_id,
+                    version=1, email_type="cold_outreach", subject="Product pitch",
+                    body="Hi Alex,\n\nInitial outreach.", status="sent",
+                    sent_at=(now - timedelta(days=1)).replace(tzinfo=None), sender_id=sender_id,
+                ))
+                db.add(EmailSendJob(
+                    id=j1_id, client_id=self.client_id, email_draft_id=d1_id, sender_id=sender_id,
+                    record_id=lead_id, project_id=proj_id, recipient_email="softneg@acme.com",
+                    status="sent", sent_at=now - timedelta(days=1), tracking_id=tid_1,
+                    smtp_response={"success": True, "message_id": "<soft-1@annulartek.com>"},
+                ))
+                await db.commit()
+
+                # 1. Soft negative reply -> closure_pending, NOT suppressed yet
+                with patch("app.services.email_queue_service.EmailQueueService.get_redis", new=AsyncMock(return_value=mem_r)):
+                    await WarmupService.process_inbound_reply(db, sender, {
+                        "from_email": "softneg@acme.com",
+                        "subject": "Re: Product pitch",
+                        "message_id": "<soft-reply-1@acme.com>",
+                        "ref_ids": ["<soft-1@annulartek.com>"],
+                        "is_opt_out": True,
+                        "is_hard_opt_out": False,
+                        "reply_snippet": "Not interested right now",
+                    })
+                    await db.commit()
+
+                ld = (await db.execute(select(LocalLead).where(LocalLead.id == lead_id))).scalar_one()
+                self.assertTrue(ld.replied)
+                self.assertEqual((ld.custom_fields or {}).get("_neg_followup_state", {}).get("stage"), "closure_pending")
+                sup_now = (await db.execute(
+                    select(EmailSuppression).where(EmailSuppression.email == "softneg@acme.com")
+                )).scalar_one_or_none()
+                self.assertIsNone(sup_now)
+
+                # Engagement prompt picks negative_closure
+                sig, _, hint = await EmailService._build_followup_engagement_context(
+                    db=db, record_id=lead_id, client_id=self.client_id,
+                    lead_data={"company_name": "Acme"},
+                    neg_state=ld.custom_fields.get("_neg_followup_state"),
+                )
+                self.assertEqual(sig, "negative_closure")
+                self.assertIn("SOFT NEGATIVE REPLY CLOSURE", hint)
+
+                # Guardrails allow negative_closure even though replied=True
+                skip = await EmailSenderService._check_recipient_guardrails(
+                    db=db, client_id=self.client_id, project_id=proj_id,
+                    recipient_email="softneg@acme.com", email_type="follow_up",
+                    lead_data={"replied": True}, record={}, policy={"deliverability_guardrails": {"stop_on_reply": True}},
+                    engagement_signal="negative_closure",
+                )
+                self.assertIsNone(skip)
+
+                # 2. Send the 1 closure follow-up -> auto-stops & suppresses
+                d2_id = uuid.uuid4()
+                db.add(EmailDraft(
+                    id=d2_id, client_id=self.client_id, project_id=proj_id, record_id=lead_id,
+                    version=2, email_type="follow_up", subject="Thanks for letting me know",
+                    body="Hi Alex,\n\nThanks for letting me know, won't follow up again.", status="approved",
+                    sender_id=sender_id,
+                    ai_metadata={"engagement_signal": "negative_closure"},
+                    context_snapshot={"standalone": True, "engagement_signal": "negative_closure"},
+                ))
+                db.add(EmailSendJob(
+                    client_id=self.client_id, email_draft_id=d2_id, sender_id=sender_id,
+                    record_id=lead_id, project_id=proj_id, recipient_email="softneg@acme.com",
+                    status="queued",
+                ))
+                await db.commit()
+
+            def _ok_smtp(*args, **kwargs):
+                return {"success": True, "message_id": "<closure-2@annulartek.com>", "attachments_count": 0}
+
+            with patch("app.services.email_sender_service.AsyncSessionFactory", self.SessionLocal), \
+                 patch.object(EmailSenderService, "get_redis", new=AsyncMock(return_value=mem_r)), \
+                 patch.object(EmailSenderService, "_get_policy", new=AsyncMock(return_value={"tracking": {"open_tracking": False, "click_tracking": False}})), \
+                 patch.object(EmailSenderService, "_check_rate_limits", new=AsyncMock(return_value=None)), \
+                 patch.object(EmailSenderService, "_send_smtp", side_effect=_ok_smtp):
+                await EmailSenderService.process_one()
+
+            async with self.SessionLocal() as db:
+                ld = (await db.execute(select(LocalLead).where(LocalLead.id == lead_id))).scalar_one()
+                self.assertEqual(ld.custom_fields["_neg_followup_state"]["stage"], "stopped")
+                sup_after = (await db.execute(
+                    select(EmailSuppression).where(EmailSuppression.email == "softneg@acme.com")
+                )).scalar_one_or_none()
+                self.assertIsNotNone(sup_after)
+                self.assertEqual(sup_after.source, "negative_closure_sent")
+
+            # 3. Pixel OPEN does NOT re-trigger stopped lead
+            async with self.SessionLocal() as db:
+                with patch("app.services.email_queue_service.EmailQueueService.get_redis", new=AsyncMock(return_value=mem_r)):
+                    await record_tracking_event(db=db, tracking_id=str(tid_1), event_type="open")
+                ld = (await db.execute(select(LocalLead).where(LocalLead.id == lead_id))).scalar_one()
+                self.assertEqual(ld.custom_fields["_neg_followup_state"]["stage"], "stopped")
+
+            with patch("app.services.email_queue_service.AsyncSessionFactory", self.SessionLocal), \
+                 patch.object(EmailQueueService, "get_redis", new=AsyncMock(return_value=mem_r)):
+                self.assertEqual(await EmailQueueService.scan_for_eligible(client_id=str(self.client_id)), 0)
+
+            # 4. Link CLICK unlocks suppression and marks reengaged_pending
+            await mem_r.delete("gtmr:email_queue", "gtmr:email_processing")
+            async with self.SessionLocal() as db:
+                with patch("app.services.email_queue_service.EmailQueueService.get_redis", new=AsyncMock(return_value=mem_r)):
+                    await record_tracking_event(
+                        db=db, tracking_id=str(tid_1), event_type="click",
+                        link_url="https://annulartechnologies.com/quantem/",
+                    )
+                sup_clicked = (await db.execute(
+                    select(EmailSuppression).where(EmailSuppression.email == "softneg@acme.com")
+                )).scalar_one_or_none()
+                self.assertIsNone(sup_clicked)
+                ld = (await db.execute(select(LocalLead).where(LocalLead.id == lead_id))).scalar_one()
+                nst = ld.custom_fields["_neg_followup_state"]
+                self.assertEqual(nst["stage"], "reengaged_pending")
+                self.assertEqual(nst["trigger"], "click")
+
+                sig_click, urls_click, _ = await EmailService._build_followup_engagement_context(
+                    db=db, record_id=lead_id, client_id=self.client_id,
+                    lead_data={"company_name": "Acme"}, neg_state=nst,
+                )
+                self.assertEqual(sig_click, "reengaged_click")
+                self.assertEqual(urls_click, ["https://annulartechnologies.com/quantem/"])
+
+                # 5. Later positive reply also re-engages even from stopped state
+                ld.custom_fields = {"_neg_followup_state": {"stage": "stopped"}}
+                db.add(EmailSuppression(
+                    client_id=self.client_id, email="softneg@acme.com",
+                    reason="unsubscribe", source="negative_closure_sent",
+                ))
+                await db.commit()
+
+                with patch("app.services.email_queue_service.EmailQueueService.get_redis", new=AsyncMock(return_value=mem_r)):
+                    await WarmupService.process_inbound_reply(db, sender, {
+                        "from_email": "softneg@acme.com",
+                        "subject": "Re: Product pitch",
+                        "message_id": "<pos-reply-2@acme.com>",
+                        "ref_ids": ["<soft-1@annulartek.com>"],
+                        "is_opt_out": False,
+                        "reply_snippet": "Actually let's schedule a call this week",
+                    })
+                    await db.commit()
+
+                sup_pos = (await db.execute(
+                    select(EmailSuppression).where(EmailSuppression.email == "softneg@acme.com")
+                )).scalar_one_or_none()
+                self.assertIsNone(sup_pos)
+                ld = (await db.execute(select(LocalLead).where(LocalLead.id == lead_id))).scalar_one()
+                self.assertEqual(ld.custom_fields["_neg_followup_state"]["stage"], "reengaged_pending")
+                self.assertEqual(ld.custom_fields["_neg_followup_state"]["trigger"], "reply")
+
+        asyncio.run(_run())
+
+    def test_policy_followup_automation_and_replied_format(self):
+        """Policy exposes follow_up_automation settings, enforces timings/toggles, and strips No Thanks from replied follow-ups."""
+        from app.api.policy import _get_redis
+        from app.core.ai_provider import bedrock_ai
+        from app.core.local_redis import create_redis_client
+        from app.models.email_draft import EmailDraft
+        from app.models.email_template import EmailTemplate
+        from app.models.local_soul import LocalSoul
+        from app.services.email_queue_service import EmailQueueService
+
+        mem_r = create_redis_client("memory://test-policy-followup")
+        with patch("app.api.policy._get_redis", new=AsyncMock(return_value=mem_r)):
+            get_res = self.client.get("/api/v1/email-service/api/policy/", headers=self.headers)
+            self.assertEqual(get_res.status_code, 200)
+            pol = get_res.json()
+            self.assertIn("follow_up_automation", pol)
+            self.assertEqual(pol["follow_up_automation"]["after_no_open_days"], 3)
+            self.assertTrue(pol["follow_up_automation"]["negative_closure_enabled"])
+
+            # Tighten after_no_open_days to 1 and verify _evaluate_standalone_followup honors it
+            pol["follow_up_automation"]["after_no_open_days"] = 1
+            pol["follow_up_automation"]["negative_closure_enabled"] = False
+            put_res = self.client.put("/api/v1/email-service/api/policy/", headers=self.headers, json=pol)
+            self.assertEqual(put_res.status_code, 200)
+
+        async def _run():
+            now = datetime.now(timezone.utc)
+            proj_id = uuid.uuid4()
+            sender_id = uuid.uuid4()
+            lead_timed_id = uuid.uuid4()
+            lead_neg_id = uuid.uuid4()
+
+            async with self.SessionLocal() as db:
+                db.add(LocalSoul(
+                    client_id=self.client_id,
+                    website_url="https://annulartechnologies.com",
+                    company_name="Annular Technologies",
+                    tone="consultative",
+                    summary="Custom AI & Android MDM.",
+                    extracted_data={"catalog_items": [{"name": "Quantem", "url": "https://annulartechnologies.com/quantem/", "type": "product", "description": "Android MDM"}]},
+                ))
+                db.add(EmailTemplate(
+                    client_id=self.client_id,
+                    name="Rex Follow-Up — Tailored Solutions & 15m Overview",
+                    email_type="follow_up",
+                    subject="{[ai: follow-up subj for {{company_name}}]}",
+                    body="{{greeting}}\n\n{[ai: write opening]}\n\nIf this isn't relevant to you, just a \"No Thanks\" would be appreciated.\n\nBest regards,\nRex",
+                    is_active=True,
+                ))
+                db.add(SenderIdentity(
+                    id=sender_id, client_id=self.client_id,
+                    email="rex@annulartek.com", domain="annulartek.com",
+                    display_name="Rex | Annular Technologies",
+                    smtp_host="smtp.annulartek.com", smtp_username="rex@annulartek.com",
+                    smtp_password_encrypted="enc", is_verified=True, is_active=True,
+                ))
+                lead_timed = LocalLead(
+                    id=lead_timed_id, client_id=self.client_id, project_id=proj_id,
+                    email="timed@acme.com", name="Sam", company_name="Acme",
+                    custom_fields={"_website_audit": {"url": "https://acme.com", "crawler_version": 2, "analyzed_at": now.isoformat(), "quality_status": "good"}},
+                )
+                db.add(lead_timed)
+                d1_id = uuid.uuid4()
+                db.add(EmailDraft(
+                    id=d1_id, client_id=self.client_id, project_id=proj_id, record_id=lead_timed_id,
+                    version=1, email_type="cold_outreach", subject="Initial pitch",
+                    body="Hi Sam,\n\nInitial pitch.", status="sent",
+                    sent_at=(now - timedelta(days=1, hours=6)).replace(tzinfo=None), sender_id=sender_id,
+                ))
+                lead_neg = LocalLead(
+                    id=lead_neg_id, client_id=self.client_id, project_id=proj_id,
+                    email="replyfmt@acme.com", name="Priya", company_name="Acme", replied=True,
+                    custom_fields={
+                        "_neg_followup_state": {"stage": "closure_pending", "snippet": "Not interested right now"},
+                        "_website_audit": {"url": "https://acme.com", "crawler_version": 2, "analyzed_at": now.isoformat(), "quality_status": "good"},
+                    },
+                )
+                db.add(lead_neg)
+                db.add(EmailDraft(
+                    id=uuid.uuid4(), client_id=self.client_id, project_id=proj_id, record_id=lead_neg_id,
+                    version=1, email_type="cold_outreach", subject="Initial pitch",
+                    body="Hi Priya,\n\nInitial pitch.", status="sent",
+                    sent_at=(now - timedelta(days=1)).replace(tzinfo=None), sender_id=sender_id,
+                ))
+                await db.commit()
+
+                with patch("app.api.policy._get_redis", new=AsyncMock(return_value=mem_r)):
+                    # 1.5 days old is due because policy overrode after_no_open_days to 1
+                    dec_timed = await EmailQueueService._evaluate_standalone_followup(db, lead_timed)
+                    self.assertIsNotNone(dec_timed)
+                    self.assertEqual(dec_timed[0], "follow_up")
+                    # closure_pending is blocked when policy negative_closure_enabled=False
+                    self.assertIsNone(await EmailQueueService._evaluate_standalone_followup(db, lead_neg))
+
+                # Generate closure draft directly and verify Rex Follow-Up template's "No Thanks" is stripped
+                async def _fake_fill(messages, **kwargs):
+                    p = messages[0]["content"]
+                    self.assertNotIn('just a "No Thanks"', p)
+                    return SimpleNamespace(text=(
+                        "<<<FILL_1>>>\nThanks for letting me know\n"
+                        "<<<FILL_2>>>\nThanks for letting me know, I completely understand and will not follow up again.\n"
+                        "<<<FILL_3>>>\nIn case priorities change, here is our Quantem overview: https://annulartechnologies.com/quantem/ . Wishing you all the best."
+                    ))
+
+                with patch("app.services.email_service.gtmr_client.get_record", new=AsyncMock(return_value=None)), \
+                     patch("app.services.email_service.gtmr_client.get_soul", new=AsyncMock(return_value=None)), \
+                     patch("app.services.email_service.gtmr_client.get_sender_profile", new=AsyncMock(return_value={})), \
+                     patch("app.services.email_service.gtmr_client.get_notes", new=AsyncMock(return_value=[])), \
+                     patch.object(bedrock_ai, "chat_with_usage", side_effect=_fake_fill):
+                    gen_close = await EmailService.generate_email(
+                        db=db, project_id=proj_id, client_id=self.client_id, record_id=lead_neg_id,
+                        user_id=self.user_id, token="", email_type="follow_up",
+                    )
+                    self.assertNotIn("No Thanks", gen_close["email"].body)
+                    self.assertTrue(gen_close["email"].body.rstrip().endswith("Rex"))
+
+                    # Also verify positive re-engaged reply follow-up excludes "No Thanks"
+                    lead_neg.custom_fields["_neg_followup_state"] = {
+                        "stage": "reengaged_pending",
+                        "trigger": "reply",
+                        "reply_snippet": "Yes, send pricing details",
+                    }
+                    await db.commit()
+
+                    async def _fake_reply_fill(messages, **kwargs):
+                        p = messages[0]["content"]
+                        self.assertNotIn('just a "No Thanks"', p)
+                        return SimpleNamespace(text=(
+                            "<<<FILL_1>>>\nDetails on Quantem for Acme\n"
+                            "<<<FILL_2>>>\nThanks for reaching back out regarding pricing for Acme.\n"
+                            "<<<FILL_3>>>\nYou can review Quantem's device management setup at https://annulartechnologies.com/quantem/ ."
+                        ))
+
+                    bedrock_ai.chat_with_usage.side_effect = _fake_reply_fill
+                    gen_rep = await EmailService.generate_email(
+                        db=db, project_id=proj_id, client_id=self.client_id, record_id=lead_neg_id,
+                        user_id=self.user_id, token="", email_type="follow_up",
+                    )
+                    self.assertNotIn("No Thanks", gen_rep["email"].body)
+                    self.assertIn("Would a quick 15-minute call this week", gen_rep["email"].body)
+                    self.assertTrue(gen_rep["email"].body.rstrip().endswith("Rex"))
+
+        asyncio.run(_run())
+
+    def test_auto_website_analysis_on_lead_upload(self):
+        from app.api.leads import _analyze_uploaded_leads_bg, _schedule_uploaded_lead_analysis, upsert_local_lead
+        from app.services.lead_website_analyzer import LeadWebsiteAnalyzer
+        from app.services.email_queue_service import EmailQueueService
+        from app.services.soul_service import SoulService
+
+        async def _run():
+            async with self.SessionLocal() as db:
+                lead = await upsert_local_lead(
+                    db=db,
+                    client_id=self.client_id,
+                    project_id=None,
+                    email="ceo@widgetcorp.io",
+                    name="Maya",
+                    company_name="WidgetCorp",
+                    custom_fields={"website": "https://widgetcorp.io"},
+                )
+                await db.commit()
+                lead_id = lead.id
+
+            fake_audit = {
+                "url": "https://widgetcorp.io",
+                "analyzed_at": datetime.now(timezone.utc).isoformat(),
+                "crawler_version": 2,
+                "score": 68,
+                "quality_status": "needs_improvement",
+                "business_summary": "WidgetCorp builds cloud widgets.",
+                "identified_needs": ["Mobile nav simplification"],
+                "outreach_angle": "Pitch engineering modernization",
+            }
+            with patch.object(SoulService, "resolve_standalone_soul", new=AsyncMock(return_value={"company_name": "Annular"})), \
+                 patch.object(LeadWebsiteAnalyzer, "analyze_website", new=AsyncMock(return_value=(fake_audit, "WidgetCorp pages"))) as mock_an:
+                cnt = await _analyze_uploaded_leads_bg(self.client_id, [lead_id], session_factory=self.SessionLocal)
+                self.assertEqual(cnt, 1)
+                self.assertEqual(mock_an.await_count, 1)
+
+                # Running again without website change should use cached _website_audit
+                cnt2 = await _analyze_uploaded_leads_bg(self.client_id, [lead_id], session_factory=self.SessionLocal)
+                self.assertEqual(cnt2, 1)
+                self.assertEqual(mock_an.await_count, 1)
+
+            async with self.SessionLocal() as db:
+                refreshed = (await db.execute(select(LocalLead).where(LocalLead.id == lead_id))).scalar_one()
+                self.assertEqual(refreshed.custom_fields["_website_audit"]["score"], 68)
+                self.assertEqual(refreshed.custom_fields["_soul_summary"]["website_quality"], "needs_improvement")
+                # When not running in live server lifespan, scheduler safely skips
+                self.assertFalse(_schedule_uploaded_lead_analysis(self.client_id, [refreshed]))
+
+                # Updating website clears stale cache so re-analysis runs
+                updated = await upsert_local_lead(
+                    db=db,
+                    client_id=self.client_id,
+                    project_id=None,
+                    email="ceo@widgetcorp.io",
+                    custom_fields={"website": "https://new-widgetcorp.io"},
+                )
+                await db.commit()
+                self.assertNotIn("_website_audit", updated.custom_fields or {})
+
+                with patch.object(EmailQueueService, "_running", True), \
+                     patch("app.api.leads._analyze_uploaded_leads_bg", new=AsyncMock(return_value=1)) as mock_bg:
+                    scheduled = _schedule_uploaded_lead_analysis(self.client_id, [updated])
+                    self.assertTrue(scheduled)
+                    await asyncio.sleep(0)
+                    self.assertEqual(mock_bg.await_count, 1)
+
+        asyncio.run(_run())
+
+    def test_distinct_followup_prompts_for_click_open_and_unopened(self):
+        from app.models.email_tracking_event import EmailTrackingEvent
+        from app.core.ai_provider import bedrock_ai
+
+        async def _run():
+            proj_id = uuid.uuid4()
+            captured_prompts = []
+
+            async def _fake_gen(**kwargs):
+                captured_prompts.append(kwargs.get("custom_prompt", ""))
+                return {
+                    "subject": "Tailored follow-up angle",
+                    "body": "Hi team,\n\nFollowing up with a tailored note.\n\nBest regards,\nRex",
+                    "tone_used": "professional",
+                    "personalization_notes": "signal-specific",
+                    "confidence_score": 88,
+                }
+
+            signals_seen = []
+            clicked_urls_seen = []
+            scenarios = [
+                ("unopened", None, {}),
+                ("open", "open", {}),
+                ("click", "click", {"link_url": "https://annulartechnologies.com/quantem/"}),
+            ]
+
+            for label, ev_type, ev_data in scenarios:
+                rid = uuid.uuid4()
+                did = uuid.uuid4()
+                async with self.SessionLocal() as db:
+                    db.add(LocalLead(
+                        id=rid, client_id=self.client_id, project_id=proj_id,
+                        email=f"{label}@acme.com", name="Kavitha", company_name="Wipro",
+                    ))
+                    db.add(EmailDraft(
+                        id=did, client_id=self.client_id, project_id=proj_id, record_id=rid,
+                        version=1, email_type="cold_outreach", subject="Initial note",
+                        body="Hi Kavitha,\n\nInitial pitch.\n\nBest regards,\nRex", status="sent",
+                    ))
+                    if ev_type:
+                        db.add(EmailTrackingEvent(
+                            client_id=self.client_id, send_job_id=uuid.uuid4(),
+                            email_draft_id=did, record_id=rid,
+                            event_type=ev_type, event_data=ev_data,
+                        ))
+                    await db.commit()
+
+                    with patch.object(bedrock_ai, "generate_outreach_email", new=AsyncMock(side_effect=_fake_gen)):
+                        res = await EmailService.generate_email(
+                            db=db,
+                            project_id=proj_id,
+                            client_id=self.client_id,
+                            record_id=rid,
+                            user_id=self.user_id,
+                            email_type="follow_up",
+                            include_website_content=False,
+                            include_activity_notes=False,
+                        )
+                    draft = res["email"]
+                    signals_seen.append(draft.ai_metadata.get("engagement_signal"))
+                    clicked_urls_seen.append(draft.ai_metadata.get("clicked_urls"))
+
+            self.assertEqual(signals_seen, ["unopened", "open", "click"])
+            self.assertEqual(clicked_urls_seen[2], ["https://annulartechnologies.com/quantem/"])
+            self.assertIn("ENGAGEMENT TRIGGER = UNOPENED", captured_prompts[0])
+            self.assertIn("ENGAGEMENT TRIGGER = EMAIL OPENED", captured_prompts[1])
+            self.assertIn("ENGAGEMENT TRIGGER = LINK CLICKED", captured_prompts[2])
+            self.assertIn("https://annulartechnologies.com/quantem/", captured_prompts[2])
+
+            from app.core.ai_provider import _scrub_artifacts, _sanitize_subject
+            scrubbed = _scrub_artifacts(
+                "Hi team,\n\nQuick note — tailored for a 15-minute chat – see https://annulartechnologies.com/product-engineering/ now."
+            )
+            self.assertNotIn("—", scrubbed)
+            self.assertNotIn("–", scrubbed)
+            self.assertIn("15-minute", scrubbed)
+            self.assertIn("https://annulartechnologies.com/product-engineering/", scrubbed)
+            subj_clean = _sanitize_subject("Android MDM — tailored for 15-minute setup")
+            self.assertNotIn("—", subj_clean)
+            self.assertIn("15-minute", subj_clean)
+
+        asyncio.run(_run())
+
+    def test_replies_list_endpoint_separates_interested_and_opt_out(self):
+        from app.models.email_suppression import EmailSuppression
+        from app.models.email_tracking_event import EmailTrackingEvent
+
+        async def _seed():
+            proj_id = uuid.uuid4()
+            r_pos = uuid.uuid4()
+            r_neg = uuid.uuid4()
+            d_pos = uuid.uuid4()
+            d_neg = uuid.uuid4()
+            j_pos = uuid.uuid4()
+            j_neg = uuid.uuid4()
+            async with self.SessionLocal() as db:
+                db.add(LocalLead(id=r_pos, client_id=self.client_id, project_id=proj_id, email="yes@acme.com", name="Kavitha", company_name="Wipro", replied=True))
+                db.add(LocalLead(id=r_neg, client_id=self.client_id, project_id=proj_id, email="no@acme.com", name="Rajan", company_name="ZTech", replied=True))
+                db.add(EmailDraft(id=d_pos, client_id=self.client_id, project_id=proj_id, record_id=r_pos, version=1, email_type="cold_outreach", subject="Wipro AI Engineering", body="Hi Kavitha,\n\nPitch.\n\nBest,\nRex", status="sent"))
+                db.add(EmailDraft(id=d_neg, client_id=self.client_id, project_id=proj_id, record_id=r_neg, version=1, email_type="cold_outreach", subject="ZTech MDM", body="Hi Rajan,\n\nPitch.\n\nBest,\nRex", status="sent"))
+                db.add(EmailSendJob(id=j_pos, client_id=self.client_id, email_draft_id=d_pos, sender_id=uuid.uuid4(), record_id=r_pos, project_id=proj_id, recipient_email="yes@acme.com", status="sent"))
+                db.add(EmailSendJob(id=j_neg, client_id=self.client_id, email_draft_id=d_neg, sender_id=uuid.uuid4(), record_id=r_neg, project_id=proj_id, recipient_email="no@acme.com", status="sent"))
+                db.add(EmailSuppression(client_id=self.client_id, email="no@acme.com", reason="unsubscribe", source="reply_opt_out", notes="Not interested"))
+                db.add(EmailTrackingEvent(client_id=self.client_id, send_job_id=j_pos, email_draft_id=d_pos, record_id=r_pos, event_type="reply", event_data={"source": "imap_reply", "from_email": "yes@acme.com", "reply_snippet": "Yes let's schedule a call"}))
+                db.add(EmailTrackingEvent(client_id=self.client_id, send_job_id=j_neg, email_draft_id=d_neg, record_id=r_neg, event_type="unsubscribe", event_data={"source": "reply_opt_out", "from_email": "no@acme.com", "reply_snippet": "Not interested"}))
+                await db.commit()
+
+        asyncio.run(_seed())
+        res_pos = self.client.get("/api/v1/email-service/api/emails/replies?sentiment=interested", headers=self.headers)
+        self.assertEqual(res_pos.status_code, 200, res_pos.text)
+        data_pos = res_pos.json()
+        self.assertEqual(data_pos["interested_count"], 1)
+        self.assertEqual(data_pos["opt_out_count"], 1)
+        self.assertEqual(len(data_pos["replies"]), 1)
+        self.assertEqual(data_pos["replies"][0]["from_email"], "yes@acme.com")
+        self.assertEqual(data_pos["replies"][0]["reply_snippet"], "Yes let's schedule a call")
+
+        res_all = self.client.get("/api/v1/email-service/api/emails/replies?sentiment=all", headers=self.headers)
+        self.assertEqual(res_all.status_code, 200)
+        self.assertEqual(len(res_all.json()["replies"]), 2)
 
 
 if __name__ == "__main__":

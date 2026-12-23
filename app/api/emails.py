@@ -230,6 +230,122 @@ async def list_all_emails(
     )
     return result
 
+
+@router.get(
+    "/replies",
+    summary="List inbound prospect replies (interested vs negative/opt-out)",
+)
+async def list_inbound_replies(
+    sentiment: str = Query("interested", description="interested | opt_out | all"),
+    limit: int = Query(100, ge=1, le=500),
+    user: ServiceUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return inbound replies classified into interested (positive) vs negative/opt-out."""
+    from sqlalchemy import select
+    from app.models.email_draft import EmailDraft
+    from app.models.email_send_job import EmailSendJob
+    from app.models.email_suppression import EmailSuppression
+    from app.models.email_tracking_event import EmailTrackingEvent
+    from app.models.local_lead import LocalLead
+
+    evs = (await db.execute(
+        select(EmailTrackingEvent)
+        .where(
+            EmailTrackingEvent.client_id == user.client_id,
+            EmailTrackingEvent.event_type.in_(["reply", "unsubscribe"]),
+        )
+        .order_by(EmailTrackingEvent.created_at.desc())
+        .limit(limit * 3)
+    )).scalars().all()
+
+    reply_evs = [
+        ev for ev in evs
+        if ev.event_type == "reply"
+        or (ev.event_type == "unsubscribe" and (ev.event_data or {}).get("source") == "reply_opt_out")
+    ]
+
+    draft_ids = {ev.email_draft_id for ev in reply_evs if ev.email_draft_id}
+    job_ids = {ev.send_job_id for ev in reply_evs if ev.send_job_id}
+    record_ids = {ev.record_id for ev in reply_evs if ev.record_id}
+
+    drafts_map = {}
+    if draft_ids:
+        for d in (await db.execute(select(EmailDraft).where(EmailDraft.id.in_(draft_ids)))).scalars().all():
+            drafts_map[d.id] = d
+
+    jobs_map = {}
+    if job_ids:
+        for j in (await db.execute(select(EmailSendJob).where(EmailSendJob.id.in_(job_ids)))).scalars().all():
+            jobs_map[j.id] = j
+
+    leads_map = {}
+    if record_ids:
+        for l in (await db.execute(select(LocalLead).where(LocalLead.id.in_(record_ids)))).scalars().all():
+            leads_map[l.id] = l
+
+    sup_map = {}
+    for s in (await db.execute(
+        select(EmailSuppression).where(EmailSuppression.client_id == user.client_id)
+    )).scalars().all():
+        sup_map[(s.email or "").strip().lower()] = s
+
+    all_items = []
+    seen_event_keys = set()
+    for ev in reply_evs:
+        ed = ev.event_data if isinstance(ev.event_data, dict) else {}
+        job = jobs_map.get(ev.send_job_id)
+        draft = drafts_map.get(ev.email_draft_id)
+        lead = leads_map.get(ev.record_id)
+        from_email = str(
+            ed.get("from_email")
+            or (job.recipient_email if job else "")
+            or (lead.email if lead else "")
+        ).strip().lower()
+        sup = sup_map.get(from_email)
+        is_opt_out = (
+            ev.event_type == "unsubscribe"
+            or (sup is not None and sup.source == "reply_opt_out")
+            or bool(job and isinstance(job.metadata_, dict) and job.metadata_.get("opt_out"))
+        )
+        item_sentiment = "opt_out" if is_opt_out else "interested"
+
+        mid = str(ed.get("message_id") or ev.id)
+        if mid in seen_event_keys:
+            continue
+        seen_event_keys.add(mid)
+
+        snippet = str(ed.get("reply_snippet") or (sup.notes if is_opt_out and sup else "") or "").strip()
+        all_items.append({
+            "id": str(ev.id),
+            "record_id": str(ev.record_id) if ev.record_id else None,
+            "project_id": str(draft.project_id) if draft else (str(lead.project_id) if lead and lead.project_id else None),
+            "email_draft_id": str(ev.email_draft_id) if ev.email_draft_id else None,
+            "from_email": from_email,
+            "lead_name": (lead.name if lead and lead.name else (job.recipient_name if job and job.recipient_name else from_email)),
+            "company_name": (lead.company_name if lead else ""),
+            "sentiment": item_sentiment,
+            "original_subject": (draft.subject if draft else ""),
+            "reply_subject": str(ed.get("subject") or ""),
+            "reply_snippet": snippet,
+            "replied_at": ev.created_at.isoformat() if ev.created_at else None,
+        })
+
+    interested_cnt = sum(1 for x in all_items if x["sentiment"] == "interested")
+    opt_out_cnt = sum(1 for x in all_items if x["sentiment"] == "opt_out")
+    if sentiment in ("interested", "opt_out"):
+        filtered = [x for x in all_items if x["sentiment"] == sentiment][:limit]
+    else:
+        filtered = all_items[:limit]
+
+    return {
+        "replies": filtered,
+        "total": len(all_items),
+        "interested_count": interested_cnt,
+        "opt_out_count": opt_out_cnt,
+    }
+
+
 @router.get(
     "/project/{project_id}",
     summary="List all emails for a specific project with tracking stats",

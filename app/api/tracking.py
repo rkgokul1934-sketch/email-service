@@ -58,8 +58,11 @@ async def record_tracking_event(
     Look up EmailSendJob in email_db and record an EmailTrackingEvent.
     Deduplicates opens occurring within 10 seconds.
     """
+    raw_tid = str(tracking_id or "").strip()
+    if raw_tid.lower().endswith((".png", ".gif")):
+        raw_tid = raw_tid.rsplit(".", 1)[0]
     try:
-        tid = uuid.UUID(str(tracking_id).strip())
+        tid = uuid.UUID(raw_tid)
     except (ValueError, AttributeError):
         logger.warning(f"Invalid tracking_id format: {tracking_id}")
         return None
@@ -76,8 +79,8 @@ async def record_tracking_event(
             draft_res = await db.execute(
                 select(EmailDraft).where(
                     or_(
-                        EmailDraft.ai_metadata["tracking_id"].astext == str(tracking_id),
-                        EmailDraft.context_snapshot["tracking_id"].astext == str(tracking_id),
+                        EmailDraft.ai_metadata["tracking_id"].astext == raw_tid,
+                        EmailDraft.context_snapshot["tracking_id"].astext == raw_tid,
                     )
                 ).order_by(EmailDraft.created_at.desc()).limit(1)
             )
@@ -126,11 +129,115 @@ async def record_tracking_event(
         await db.commit()
         await db.refresh(event)
         logger.info(f"Recorded EmailTrackingEvent ({event_type}) for send_job={job.id}, event_id={event.id}")
+
+        if event_type == "click":
+            await _maybe_reengage_on_click(
+                db=db,
+                job=job,
+                link_url=link_url or payload_data.get("link_url"),
+            )
+
         return event
     except Exception as exc:
         logger.error(f"Failed to record tracking event for tid={tracking_id}: {exc}", exc_info=True)
         await db.rollback()
         return None
+
+
+async def _maybe_reengage_on_click(
+    db: AsyncSession,
+    job: EmailSendJob,
+    link_url: Optional[str] = None,
+) -> bool:
+    """Re-open sending for a soft-stopped lead when they intentionally click a tracked link."""
+    try:
+        from app.models.local_lead import LocalLead
+        try:
+            from app.api.policy import get_effective_policy
+            eff_pol = await get_effective_policy(
+                str(job.client_id),
+                str(job.project_id) if job.project_id else None,
+                db=db,
+            )
+            fua = (eff_pol or {}).get("follow_up_automation") or {}
+            if not fua.get("reengage_on_click", True):
+                return False
+        except Exception:
+            pass
+
+        rcpt_low = (job.recipient_email or "").strip().lower()
+        conds = [LocalLead.id == job.record_id] if job.record_id else []
+        if rcpt_low:
+            conds.append(LocalLead.email == rcpt_low)
+        if not conds:
+            return False
+
+        leads = (await db.execute(
+            select(LocalLead).where(LocalLead.client_id == job.client_id, or_(*conds))
+        )).scalars().all()
+
+        sups = []
+        if rcpt_low:
+            sups = (await db.execute(
+                select(EmailSuppression).where(
+                    EmailSuppression.client_id == job.client_id,
+                    EmailSuppression.email == rcpt_low,
+                )
+            )).scalars().all()
+
+        # Never override bounces, one-click unsubscribe links, or explicit hard opt-outs
+        if any(s.source not in ("negative_closure_sent",) for s in sups):
+            return False
+
+        stages = {
+            (ld.custom_fields or {}).get("_neg_followup_state", {}).get("stage")
+            for ld in leads
+            if isinstance(ld.custom_fields, dict)
+        }
+        if "hard_stopped" in stages:
+            return False
+
+        has_closure_sup = any(s.source == "negative_closure_sent" for s in sups)
+        if not has_closure_sup and not (stages & {"stopped", "closure_pending", "closure_drafted"}):
+            return False
+
+        for s in sups:
+            if s.source == "negative_closure_sent":
+                await db.delete(s)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for ld in leads:
+            cf = dict(ld.custom_fields or {})
+            cf["_neg_followup_state"] = {
+                "stage": "reengaged_pending",
+                "trigger": "click",
+                "clicked_url": str(link_url or "")[:300],
+                "trigger_job_id": str(job.id),
+                "triggered_at": now_iso,
+            }
+            ld.custom_fields = cf
+            flag_modified(ld, "custom_fields")
+
+        await db.commit()
+
+        try:
+            from app.services.email_queue_service import EmailQueueService
+            for ld in leads:
+                await EmailQueueService.enqueue_if_idle(
+                    record_id=str(ld.id),
+                    project_id=str(ld.project_id or job.project_id),
+                    client_id=str(job.client_id),
+                    email_type="follow_up",
+                    priority=15,
+                )
+        except Exception as eq_err:
+            logger.debug(f"Click re-engagement queued for periodic scanner ({eq_err})")
+
+        logger.info(f"🔓 Link click re-engaged stopped lead {rcpt_low or job.record_id} ({link_url or ''})")
+        return True
+    except Exception as exc:
+        logger.warning(f"Click re-engagement check failed (non-fatal): {exc}")
+        return False
 
 
 @router.post("/internal/track-event", summary="Internal tracking event ingestion")
@@ -227,8 +334,8 @@ async def record_visitor_location(
         return {"success": False, "error": str(exc)}
 
 
-@router.get("/t/o/{tracking_id}.png", summary="Open tracking pixel", include_in_schema=False)
 @router.get("/t/o/{tracking_id}", summary="Open tracking pixel alternative", include_in_schema=False)
+@router.get("/t/o/{tracking_id}.png", summary="Open tracking pixel", include_in_schema=False)
 async def track_open(
     tracking_id: str,
     request: Request,

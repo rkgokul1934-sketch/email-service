@@ -18,8 +18,9 @@ from typing import Optional, Dict
 
 import httpx
 import redis.asyncio as aioredis
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import settings
 from app.database import AsyncSessionFactory
@@ -851,6 +852,8 @@ class EmailSenderService:
         subject: str, html_body: str, plain_body: str = "", attachments: list = None,
         unsubscribe_url: Optional[str] = None,
         plain_text_only: bool = False,
+        in_reply_to: Optional[str] = None,
+        references: Optional[str] = None,
     ) -> Dict:
         """
         Synchronous SMTP send. Returns dict with success/error info.
@@ -921,6 +924,9 @@ class EmailSenderService:
             )
             if not msg.get("Message-ID"):
                 msg["Message-ID"] = f"<{uuid.uuid4()}@{sender_domain}>"
+            if in_reply_to:
+                msg["In-Reply-To"] = in_reply_to
+                msg["References"] = references or in_reply_to
 
             # Phase 2: RFC 8058 One-Click Unsubscribe headers
             effective_unsub = unsubscribe_url
@@ -1030,11 +1036,13 @@ class EmailSenderService:
         lead_data: dict,
         record: dict,
         policy: dict,
+        engagement_signal: Optional[str] = None,
     ) -> Optional[str]:
         """Enforce recipient consent, per-recipient frequency cooldown, and follow-up caps."""
         guardrails = (policy or {}).get("deliverability_guardrails", {})
         rate_limits = (policy or {}).get("rate_limits", {})
         clean_email = recipient_email.strip().lower()
+        is_special_signal = engagement_signal in ("negative_closure", "reengaged_click", "reengaged_reply")
 
         if guardrails.get("require_recipient_consent"):
             consent_vals = [
@@ -1048,7 +1056,7 @@ class EmailSenderService:
             ):
                 return "Recipient lacks opt-in consent"
 
-        if email_type == "follow_up" and guardrails.get("stop_on_reply", True):
+        if email_type == "follow_up" and guardrails.get("stop_on_reply", True) and not is_special_signal:
             replied = (
                 lead_data.get("replied")
                 or (record or {}).get("replied")
@@ -1072,9 +1080,9 @@ class EmailSenderService:
         max_per_week = int(rate_limits.get("max_emails_per_recipient_per_week", 0) or 0)
         max_follow_ups = int(guardrails.get("max_follow_ups", 0) or 0)
 
-        if min_days > 0 or max_per_week > 0:
+        if (min_days > 0 and not is_special_signal) or max_per_week > 0:
             now = datetime.now(timezone.utc)
-            if min_days > 0:
+            if min_days > 0 and not is_special_signal:
                 cutoff = now - timedelta(days=min_days)
                 recent_q = await db.execute(
                     select(func.count(EmailSendJob.id)).where(
@@ -1101,7 +1109,7 @@ class EmailSenderService:
                 if week_cnt >= max_per_week:
                     return f"Recipient weekly frequency cap reached ({week_cnt}/{max_per_week})"
 
-        if email_type == "follow_up" and max_follow_ups > 0:
+        if email_type == "follow_up" and max_follow_ups > 0 and not is_special_signal:
             fu_q = await db.execute(
                 select(func.count(EmailSendJob.id)).where(
                     EmailSendJob.client_id == client_id,
@@ -1146,6 +1154,11 @@ class EmailSenderService:
                         dtid = d.ai_metadata.get("tracking_id")
                     if not dtid and d.context_snapshot and isinstance(d.context_snapshot, dict):
                         dtid = d.context_snapshot.get("tracking_id")
+                    eng_sig = None
+                    if d.ai_metadata and isinstance(d.ai_metadata, dict):
+                        eng_sig = d.ai_metadata.get("engagement_signal")
+                    if not eng_sig and d.context_snapshot and isinstance(d.context_snapshot, dict):
+                        eng_sig = d.context_snapshot.get("engagement_signal")
                     drafts_to_process.append({
                         "id": d.id,
                         "client_id": d.client_id,
@@ -1154,6 +1167,7 @@ class EmailSenderService:
                         "sender_id": getattr(d, "sender_id", None),
                         "email_type": getattr(d, "email_type", "cold_outreach"),
                         "tracking_id": dtid,
+                        "engagement_signal": eng_sig,
                         "context_snapshot": d.context_snapshot if isinstance(d.context_snapshot, dict) else {},
                     })
 
@@ -1375,6 +1389,7 @@ class EmailSenderService:
                             lead_data=lead_data,
                             record=record,
                             policy=policy,
+                            engagement_signal=draft_info.get("engagement_signal"),
                         )
                         if rcpt_skip:
                             logger.info(
@@ -1972,9 +1987,50 @@ class EmailSenderService:
                 if not plain_text_only:
                     html_body = cls._clean_html_wire(html_body)
 
+                # Thread follow-ups / re-engagements onto the original sent conversation (In-Reply-To + References + Re:)
+                in_reply_to_hdr = None
+                references_hdr = None
+                if draft.email_type in ("follow_up", "re_engagement"):
+                    try:
+                        prior_drafts = (await db.execute(
+                            select(EmailDraft)
+                            .where(
+                                EmailDraft.client_id == job.client_id,
+                                EmailDraft.record_id == job.record_id,
+                                EmailDraft.id != draft.id,
+                                EmailDraft.status == "sent",
+                            )
+                            .order_by(EmailDraft.version.asc(), EmailDraft.created_at.asc())
+                        )).scalars().all()
+                        if prior_drafts:
+                            prior_ids = [pd.id for pd in prior_drafts]
+                            prior_jobs = (await db.execute(
+                                select(EmailSendJob)
+                                .where(
+                                    EmailSendJob.email_draft_id.in_(prior_ids),
+                                    EmailSendJob.status == "sent",
+                                )
+                                .order_by(EmailSendJob.sent_at.asc(), EmailSendJob.created_at.asc())
+                            )).scalars().all()
+                            msg_ids = []
+                            for pj in prior_jobs:
+                                mid = ((pj.smtp_response or {}).get("message_id") or "").strip()
+                                if mid and "@" in mid and mid not in msg_ids:
+                                    msg_ids.append(mid)
+                            if msg_ids:
+                                in_reply_to_hdr = msg_ids[-1]
+                                references_hdr = " ".join(msg_ids)
+                            orig_subj = (prior_drafts[0].subject or "").strip()
+                            if orig_subj and not (draft.subject or "").strip().lower().startswith("re:"):
+                                clean_orig = re.sub(r"^(?:re:\s*)+", "", orig_subj, flags=re.IGNORECASE).strip()
+                                if clean_orig:
+                                    draft.subject = f"Re: {clean_orig}"
+                    except Exception as thr_err:
+                        logger.debug(f"Thread header lookup note for draft {draft.id}: {thr_err}")
+
                 # Send via SMTP (run in executor to avoid blocking)
                 loop = asyncio.get_event_loop()
-                if unsub_url or plain_text_only:
+                if unsub_url or plain_text_only or in_reply_to_hdr:
                     import functools
                     smtp_fn = functools.partial(
                         cls._send_smtp,
@@ -1986,6 +2042,8 @@ class EmailSenderService:
                         attachments if attachments else None,
                         unsubscribe_url=unsub_url,
                         plain_text_only=plain_text_only,
+                        in_reply_to=in_reply_to_hdr,
+                        references=references_hdr,
                     )
                     smtp_result = await loop.run_in_executor(None, smtp_fn)
                 else:
@@ -2010,6 +2068,56 @@ class EmailSenderService:
                     if not draft.context_snapshot:
                         draft.context_snapshot = {}
                     draft.context_snapshot["original_body"] = original_body
+
+                    # Enforce post-negative lifecycle after sending 1 closure or re-engagement follow-up
+                    eng_sig = (
+                        (draft.ai_metadata or {}).get("engagement_signal")
+                        if isinstance(draft.ai_metadata, dict)
+                        else None
+                    ) or (
+                        draft.context_snapshot.get("engagement_signal")
+                        if isinstance(draft.context_snapshot, dict)
+                        else None
+                    )
+                    if eng_sig in ("negative_closure", "reengaged_click", "reengaged_reply"):
+                        from app.models.local_lead import LocalLead
+                        rcpt_low = (job.recipient_email or "").strip().lower()
+                        matched_leads = (await db.execute(
+                            select(LocalLead).where(
+                                LocalLead.client_id == job.client_id,
+                                or_(LocalLead.id == job.record_id, LocalLead.email == rcpt_low),
+                            )
+                        )).scalars().all()
+                        for ld in matched_leads:
+                            cf = dict(ld.custom_fields or {})
+                            nst = dict(cf.get("_neg_followup_state") or {})
+                            if eng_sig == "negative_closure":
+                                nst["stage"] = "stopped"
+                                nst["closure_sent_at"] = now.isoformat()
+                                nst["closure_job_id"] = str(job.id)
+                            else:
+                                nst["stage"] = "reengaged_sent"
+                                nst["reengaged_sent_at"] = now.isoformat()
+                                nst["reengaged_job_id"] = str(job.id)
+                            cf["_neg_followup_state"] = nst
+                            ld.custom_fields = cf
+                            flag_modified(ld, "custom_fields")
+
+                        if eng_sig == "negative_closure" and rcpt_low:
+                            existing_sup = (await db.execute(
+                                select(EmailSuppression.id).where(
+                                    EmailSuppression.client_id == job.client_id,
+                                    EmailSuppression.email == rcpt_low,
+                                ).limit(1)
+                            )).scalar_one_or_none()
+                            if not existing_sup:
+                                db.add(EmailSuppression(
+                                    client_id=job.client_id,
+                                    email=rcpt_low,
+                                    reason="unsubscribe",
+                                    source="negative_closure_sent",
+                                    notes="Stopped after 1 post-negative closing follow-up",
+                                ))
 
                     await db.commit()
                     await cls._log(record_id_short, True, f"Sent to {job.recipient_email}", client_id=str(job.client_id), project_id=str(draft.project_id))

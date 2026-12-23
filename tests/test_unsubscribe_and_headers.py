@@ -103,6 +103,37 @@ class TestUnsubscribeAndHeaders(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post_resp.status_code, 200)
         self.assertEqual(post_resp.json()["status"], "unsubscribed")
 
+    def test_open_pixel_png_endpoint_records_open_event(self):
+        with patch("app.api.tracking.record_tracking_event", new=AsyncMock(return_value=None)) as mock_rec:
+            resp = self.client.get(f"/t/o/{self.tracking_id}.png")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("content-type"), "image/png")
+            mock_rec.assert_awaited_once()
+            self.assertEqual(mock_rec.await_args.kwargs["tracking_id"], str(self.tracking_id))
+            self.assertEqual(mock_rec.await_args.kwargs["event_type"], "open")
+
+    async def test_record_open_strips_png_suffix(self):
+        mock_db = MagicMock()
+        mock_job = MagicMock()
+        mock_job.id = uuid.uuid4()
+        mock_job.client_id = uuid.uuid4()
+        mock_job.email_draft_id = uuid.uuid4()
+        mock_job.record_id = uuid.uuid4()
+        job_res = MagicMock()
+        job_res.scalar_one_or_none.return_value = mock_job
+        dup_res = MagicMock()
+        dup_res.scalar_one_or_none.return_value = None
+        mock_db.execute = AsyncMock(side_effect=[job_res, dup_res])
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+        mock_db.refresh = AsyncMock()
+        mock_db.rollback = AsyncMock()
+
+        from app.api.tracking import record_tracking_event
+        ev = await record_tracking_event(mock_db, f"{self.tracking_id}.png", "open")
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.event_type, "open")
+
     def test_inject_unsubscribe_footer_before_pixel_and_body(self):
         unsub_url = f"https://api.gtmer.ai/api/v1/email-service/t/u/{self.tracking_id}"
         html = (

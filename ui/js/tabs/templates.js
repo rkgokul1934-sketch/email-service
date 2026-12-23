@@ -119,6 +119,7 @@ export async function renderTemplates(container) {
     { key: "recipient_first_name", label: "First Name", placeholder: "{{recipient_first_name}}" },
     { key: "company_name", label: "Company", placeholder: "{{company_name}}" },
     { key: "sender_first_name", label: "Sender Name", placeholder: "{{sender_first_name}}" },
+    { key: "sender_company", label: "Sender Company", placeholder: "{{sender_company}}" },
     { key: "website_url", label: "Website URL", placeholder: "{{website_url}}" },
   ];
   let cachedDocs = [];
@@ -288,6 +289,8 @@ export async function renderTemplates(container) {
             </select>
           </div>
           <div class="form-group"><label>Project ID (empty = org-wide)</label><input id="tf-pid" value="${esc(state.projectId)}" /></div>
+          <div class="form-group"><label>Person Name (Optional — e.g. Gokul)</label><input id="tf-sender-name" placeholder="Leave blank to use default sender" /></div>
+          <div class="form-group"><label>Company Name (Optional — e.g. Tech or Automation)</label><input id="tf-company" placeholder="Leave blank to use default Soul company" /></div>
           <div class="form-group" style="grid-column:1 / -1"><label>Description (used by AI selector)</label><input id="tf-desc" placeholder="Best for SaaS / B2B leads..." /></div>
           ${builderToolsHtml("tf")}
           <div class="form-group" style="grid-column:1 / -1"><label>Subject*</label><input id="tf-subj" required value="{[ai: write a specific subject hook]} — {{company_name}}" /></div>
@@ -358,6 +361,8 @@ Best,
                   (t) => `<tr>
                     <td>
                       <strong>${esc(t.name)}</strong>
+                      ${t.document_config?.sender_name ? `<span class="badge badge-green" style="margin-left:6px">${esc(t.document_config.sender_name)}</span>` : ""}
+                      ${t.document_config?.company_name ? `<span class="badge badge-blue" style="margin-left:6px">${esc(t.document_config.company_name)}</span>` : ""}
                       <div class="stat-sub">${esc(t.description || "")}</div>
                     </td>
                     <td>
@@ -424,6 +429,8 @@ Best,
             ${TONES.map((tn) => `<option value="${tn}" ${t.tone === tn ? "selected" : ""}>${tn}</option>`).join("")}
           </select>
         </div>
+        <div class="form-group"><label>Person Name (Optional — e.g. Gokul)</label><input id="et-sender-name" value="${esc(docCfg.sender_name || "")}" placeholder="Leave blank to use default sender" /></div>
+        <div class="form-group"><label>Company Name (Optional — e.g. Tech or Automation)</label><input id="et-company" value="${esc(docCfg.company_name || "")}" placeholder="Leave blank to use default Soul company" /></div>
         <div class="form-group" style="grid-column:1 / -1"><label>Description (used by AI selector)</label><input id="et-desc" value="${esc(t.description || "")}" /></div>
         ${builderToolsHtml("et", docCfg)}
       </div>
@@ -445,6 +452,8 @@ Best,
             description: wrap.querySelector("#et-desc").value,
             subject: wrap.querySelector("#et-subj").value,
             body: wrap.querySelector("#et-body").value,
+            sender_name: wrap.querySelector("#et-sender-name").value.trim(),
+            company_name: wrap.querySelector("#et-company").value.trim(),
             body_instruction: wrap.querySelector("#et-instr").value.trim(),
             document_config: collectDocConfig(wrap, "et"),
           },
@@ -570,6 +579,8 @@ Best,
           project_id: document.getElementById("tf-pid").value.trim() || null,
           subject: document.getElementById("tf-subj").value,
           body: document.getElementById("tf-body").value,
+          sender_name: document.getElementById("tf-sender-name").value.trim(),
+          company_name: document.getElementById("tf-company").value.trim(),
           body_instruction: document.getElementById("tf-instr").value.trim(),
           document_config: collectDocConfig(container, "tf"),
         },

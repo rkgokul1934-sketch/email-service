@@ -63,7 +63,9 @@ def _sanitize_subject(subject: str) -> str:
         " " if unicodedata.category(ch) in ("Zs", "Cc", "Cf") or ch == "\xa0" else ch
         for ch in subject
     )
-    # Collapse multiple spaces
+    # Strip Unicode em/en dashes and spaced punctuation dashes from subjects (keep hyphenated words like 15-minute)
+    cleaned = re.sub(r"\s*[—–]\s*|\s+-\s+", ", ", cleaned)
+    cleaned = re.sub(r",\s*,+", ", ", cleaned)
     cleaned = re.sub(r" {2,}", " ", cleaned).strip()
     # Strip stray leading/trailing punctuation (pipes, dashes, etc.) but not alphanumeric
     cleaned = cleaned.strip("| -–—,.")
@@ -90,6 +92,11 @@ def _scrub_artifacts(text: str) -> str:
     text = re.sub(r'\bFILL_\d+\b', '', text)
     # Remove the hint text the LLM sometimes echoes verbatim
     text = re.sub(r'\(write the actual content for FILL_\d+ here\)', '', text, flags=re.IGNORECASE)
+    # Remove Unicode em-dashes / en-dashes and spaced punctuation dashes while keeping hyphenated words & URLs
+    text = re.sub(r'\s*[—–]\s*', ', ', text)
+    text = re.sub(r'(?m)(?<!^)\s+-\s+', ', ', text)
+    text = re.sub(r',\s*,+', ', ', text)
+    text = re.sub(r'([.!?])\s*,', r'\1', text)
     # Collapse triple+ blank lines → max one blank line (preserve paragraph spacing)
     text = re.sub(r'\n{3,}', '\n\n', text)
     return text.strip()
@@ -295,7 +302,8 @@ F8. Natural personalisation: Every email must reference at least one specific, c
 F9. Length: 3-5 short paragraphs maximum. Each paragraph 1-3 sentences. Concise always wins.
 F10. Never start the body with your company name or who you are. Lead with VALUE or RELEVANCE to the recipient.
 F11. Links & URLs: When including a link, ONLY use genuine HTTPS company domain links (`https://...`). NEVER use URL shorteners (bit.ly, tinyurl.com, t.co, etc.), plain `http://` links, or misleading anchor text.
-F12. Dates & Years: NEVER mention outdated years like 2023 or 2024. Write timeless phrasing or use only verified dates from data.""".strip()
+F12. Dates & Years: NEVER mention outdated years like 2023 or 2024. Write timeless phrasing or use only verified dates from data.
+F13. Punctuation: NEVER use em-dashes (`—`), en-dashes (`–`), or spaced hyphens (` - `) anywhere in subject or body. Use commas or periods instead.""".strip()
 
 
 

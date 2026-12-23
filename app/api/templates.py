@@ -41,6 +41,8 @@ class TemplateCreateRequest(BaseModel):
     tone: str = "professional"
     project_id: Optional[str] = None   # None = org-wide template
     body_instruction: Optional[str] = ""  # Global instruction applied to all AI blocks in this template
+    company_name: Optional[str] = ""  # Optional per-template sender company override (e.g. Tech / Automation)
+    sender_name: Optional[str] = ""  # Optional per-template sender person name override (e.g. Gokul)
     document_config: Optional[Dict[str, Any]] = None
 
 
@@ -53,6 +55,8 @@ class TemplateUpdateRequest(BaseModel):
     tone: Optional[str] = None
     is_active: Optional[bool] = None
     body_instruction: Optional[str] = None  # Global instruction applied to all AI blocks
+    company_name: Optional[str] = None  # Optional per-template sender company override
+    sender_name: Optional[str] = None  # Optional per-template sender person name override
     document_config: Optional[Dict[str, Any]] = None
 
 
@@ -150,6 +154,75 @@ def _build_substitution_context(lead_data: dict, sender_name: str = "") -> dict:
     return ctx
 
 
+def apply_template_company_override(
+    soul: Optional[dict],
+    default_sender_company: str,
+    template_company_name: str,
+) -> tuple[dict, str, str]:
+    """Apply an optional per-template sender company override to soul and AI instructions."""
+    override = (template_company_name or "").strip()
+    base_soul = dict(soul or {})
+    if not override:
+        eff_company = (default_sender_company or base_soul.get("company_name") or "").strip()
+        return base_soul, eff_company, ""
+
+    old_company = (base_soul.get("company_name") or default_sender_company or "").strip()
+    base_soul["company_name"] = override
+    if old_company and old_company.lower() != override.lower():
+        pattern = re.compile(re.escape(old_company), re.IGNORECASE)
+        for key in ("tagline", "summary", "value_proposition"):
+            val = base_soul.get(key)
+            if isinstance(val, str) and val:
+                base_soul[key] = pattern.sub(override, val)
+
+    never_clause = (
+        f' (never "{old_company}")'
+        if old_company and old_company.lower() != override.lower()
+        else ""
+    )
+    company_instr = (
+        f'Represent our company strictly as "{override}" throughout this email and signature. '
+        f'Always refer to our company as "{override}"{never_clause}.'
+    )
+    return base_soul, override, company_instr
+
+
+def apply_template_sender_override(
+    default_sender_name: str,
+    template_sender_name: str,
+    template_body: str = "",
+    effective_company: str = "",
+) -> tuple[str, str, str]:
+    """Apply an optional per-template sender person name override (e.g. 'Gokul')."""
+    override = (template_sender_name or "").strip()
+    if not override:
+        return default_sender_name, template_body, ""
+
+    first_name = override.split()[0]
+    updated_body = template_body or ""
+    if updated_body:
+        # Update hardcoded intro patterns like `"Rex from {{sender_company}}"` -> `"Gokul from {{sender_company}}"`
+        updated_body = re.sub(
+            r'(["\'])\s*[A-Za-z][A-Za-z.\'-]{0,30}(\s+from\s+\{\{sender_company\}\})',
+            rf"\1{first_name}\2",
+            updated_body,
+        )
+        # Update static trailing sign-off name like `Best regards,\nRex` -> `Best regards,\nGokul`
+        updated_body = re.sub(
+            r"(?im)(^(?:best regards|best|regards|warm regards|kind regards|thanks|thank you|sincerely|cheers),?\s*\r?\n)([^\r\n\{\[]+?)(?=\s*\Z)",
+            rf"\1{override}",
+            updated_body,
+        )
+
+    from_phrase = f'"{first_name} from {effective_company}"' if effective_company else f'"{first_name}"'
+    sender_instr = (
+        f'CRITICAL OVERRIDE: The sender person name is strictly "{override}" (first name "{first_name}"). '
+        f'Always introduce yourself as {from_phrase} and sign off strictly as "{override}". '
+        f'Ignore and override any other sender person name mentioned in earlier instructions or examples.'
+    )
+    return override, updated_body, sender_instr
+
+
 def _render_template(subject: str, body: str, data: dict) -> tuple[str, list]:
     """
     Substitute {{field_key}} placeholders with actual record values.
@@ -232,12 +305,20 @@ async def create_template(
 ):
     """Create a new email template (org-wide if no project_id, campaign-specific if project_id given)."""
     variables = _extract_variables(req.subject, req.body)
-    # Store body_instruction + attachment config in document_config (no migration needed — JSONB field)
+    # Store body_instruction + company_name + attachment config in document_config (no migration needed — JSONB field)
     doc_cfg = dict(req.document_config or {})
     if req.body_instruction is not None:
         doc_cfg["body_instruction"] = req.body_instruction or ""
     else:
         doc_cfg.setdefault("body_instruction", "")
+    if req.company_name is not None:
+        doc_cfg["company_name"] = req.company_name.strip()
+    else:
+        doc_cfg.setdefault("company_name", "")
+    if req.sender_name is not None:
+        doc_cfg["sender_name"] = req.sender_name.strip()
+    else:
+        doc_cfg.setdefault("sender_name", "")
     t = EmailTemplate(
         client_id=user.client_id,
         project_id=uuid.UUID(req.project_id) if req.project_id else None,
@@ -308,6 +389,7 @@ async def get_template_variables(
         ("country", "Country", "text"),
         ("timezone", "Timezone", "text"),
         ("sender_name", "Sender Name", "text"),
+        ("sender_company", "Sender Company", "text"),
         ("greeting", "Greeting", "text"),
         ("website_status", "Website Quality Status", "text"),
         ("website_score", "Website Audit Score", "text"),
@@ -351,17 +433,23 @@ async def update_template(
 ):
     t = await _get_template(db, template_id, user.client_id)
     update_data = req.model_dump(exclude_unset=True)
-    # Merge document_config and body_instruction without dropping existing keys
+    # Merge document_config, body_instruction, company_name, and sender_name without dropping existing keys
     incoming_doc_cfg = update_data.pop("document_config", None)
     body_instruction = update_data.pop("body_instruction", None)
+    company_name = update_data.pop("company_name", None)
+    sender_name = update_data.pop("sender_name", None)
     for field, value in update_data.items():
         setattr(t, field, value)
-    if incoming_doc_cfg is not None or body_instruction is not None:
+    if incoming_doc_cfg is not None or body_instruction is not None or company_name is not None or sender_name is not None:
         current_cfg = dict(t.document_config or {})
         if isinstance(incoming_doc_cfg, dict):
             current_cfg.update(incoming_doc_cfg)
         if body_instruction is not None:
             current_cfg["body_instruction"] = body_instruction
+        if company_name is not None:
+            current_cfg["company_name"] = company_name.strip()
+        if sender_name is not None:
+            current_cfg["sender_name"] = sender_name.strip()
         t.document_config = current_cfg
     # Re-extract variables if subject or body changed
     if req.subject is not None or req.body is not None:
@@ -470,14 +558,21 @@ async def preview_template(
 ):
     """Render a template with lead data from LocalLead or gtmer-core-api."""
     t = await _get_template(db, template_id, user.client_id)
-    data_fields, _, sender_name = await _resolve_preview_context(
+    data_fields, soul, sender_name = await _resolve_preview_context(
         db, user.client_id, req.project_id, req.record_id
     )
     if not data_fields:
         raise HTTPException(404, "Record not found in local leads or gtmer-core-api")
 
-    subst_ctx = _build_substitution_context(data_fields, sender_name=sender_name)
-    rendered_subject, rendered_body, unresolved = _render_template(t.subject, t.body, subst_ctx)
+    tpl_company_name = ((t.document_config or {}).get("company_name") or "").strip()
+    tpl_sender_name = ((t.document_config or {}).get("sender_name") or "").strip()
+    effective_company = tpl_company_name or ((soul or {}).get("company_name") or "").strip()
+    effective_sender_name, preview_body, _ = apply_template_sender_override(
+        sender_name, tpl_sender_name, t.body or "", effective_company=effective_company
+    )
+    subst_ctx = _build_substitution_context(data_fields, sender_name=effective_sender_name)
+    subst_ctx["sender_company"] = effective_company
+    rendered_subject, rendered_body, unresolved = _render_template(t.subject, preview_body, subst_ctx)
 
     return {
         "template_id": str(template_id),
@@ -502,6 +597,8 @@ async def _generate_preview_result(
     template_subject: str = "",
     template_body: str = "",
     body_instruction: str = "",
+    template_company_name: str = "",
+    template_sender_name: str = "",
 ):
     """
     Core preview logic — shared by both sync and async strategies.
@@ -572,9 +669,15 @@ async def _generate_preview_result(
     # 6. Build full substitution context (lead + sender + computed variables)
     #    Keeps {[ai:...]} tokens intact — only {{var}} tokens are resolved here.
     from app.core.ai_provider import _substitute_vars
-    sender_company = (soul.get("company_name") or "").strip()
+    soul, sender_company, company_instr = apply_template_company_override(
+        soul, (soul.get("company_name") or "").strip(), template_company_name
+    )
+    sender_name, template_body, sender_instr = apply_template_sender_override(
+        sender_name, template_sender_name, template_body, effective_company=sender_company
+    )
+    effective_body_instruction = " | ".join(filter(None, [body_instruction or "", company_instr, sender_instr]))
     subst_ctx = _build_substitution_context(lead_data, sender_name=sender_name)
-    subst_ctx.setdefault("sender_company", sender_company)
+    subst_ctx["sender_company"] = sender_company
     subst_ctx.setdefault("website_status", (website_audit or {}).get("quality_status", ""))
     subst_ctx.setdefault("website_score", str((website_audit or {}).get("score", "")))
     subst_ctx.setdefault("website_issues", "; ".join((website_audit or {}).get("issues_found") or []))
@@ -595,7 +698,7 @@ async def _generate_preview_result(
         email_type=email_type or "cold_outreach",
         tone=tone or "professional",
         custom_prompt="",
-        body_instruction=body_instruction or "",
+        body_instruction=effective_body_instruction,
         pipeline_stage="",
         sender_name=sender_name,
         sender_company=sender_company,
@@ -627,6 +730,8 @@ async def _run_preview_job(
     template_subject: str = "",
     template_body: str = "",
     body_instruction: str = "",
+    template_company_name: str = "",
+    template_sender_name: str = "",
 ):
     """Async strategy: runs preview in background, writes result to Redis."""
     import logging
@@ -647,6 +752,8 @@ async def _run_preview_job(
             template_subject=template_subject,
             template_body=template_body,
             body_instruction=body_instruction,
+            template_company_name=template_company_name,
+            template_sender_name=template_sender_name,
         )
         await r.setex(f"gtmr:preview_job:{job_id}", 300, json.dumps({"status": "completed", "result": result}))
     except Exception as e:
@@ -677,6 +784,8 @@ async def generate_preview_email(
     try:
         t = await _get_template(db, template_id, user.client_id)
         tpl_body_instr = (t.document_config or {}).get("body_instruction", "") or ""
+        tpl_company_name = ((t.document_config or {}).get("company_name") or "").strip()
+        tpl_sender_name = ((t.document_config or {}).get("sender_name") or "").strip()
 
         if PREVIEW_STRATEGY == "sync":
             # ── Synchronous strategy: run inline, return result directly ──
@@ -689,6 +798,8 @@ async def generate_preview_email(
                 template_subject=t.subject or "",
                 template_body=t.body or "",
                 body_instruction=tpl_body_instr,
+                template_company_name=tpl_company_name,
+                template_sender_name=tpl_sender_name,
             )
             return {"strategy": "sync", "status": "completed", "result": result}
         else:
@@ -708,6 +819,8 @@ async def generate_preview_email(
                 template_subject=t.subject or "",
                 template_body=t.body or "",
                 body_instruction=tpl_body_instr,
+                template_company_name=tpl_company_name,
+                template_sender_name=tpl_sender_name,
             )
             return {"strategy": "async", "job_id": job_id, "status": "processing"}
     except HTTPException:

@@ -14,6 +14,7 @@ from uuid import UUID
 
 from sqlalchemy import select, func, text, or_, and_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.models.email_draft import EmailDraft
 from app.models.email_send_job import EmailSendJob
@@ -175,6 +176,23 @@ class EmailService:
         # Run database queries sequentially to prevent concurrent AsyncSession usage
         prior_emails = await EmailService._get_prior_emails(db, record_id, max_prior_emails)
         next_version = await EmailService._get_next_version(db, record_id)
+        engagement_signal, clicked_urls, engagement_hint = (None, [], "")
+        neg_state = (
+            local_lead.custom_fields.get("_neg_followup_state")
+            if local_lead is not None and isinstance(local_lead.custom_fields, dict)
+            else None
+        )
+        if prior_emails and email_type in ("follow_up", "re_engagement"):
+            engagement_signal, clicked_urls, engagement_hint = (
+                await EmailService._build_followup_engagement_context(
+                    db=db,
+                    record_id=record_id,
+                    client_id=client_id,
+                    lead_data=lead_data,
+                    neg_state=neg_state,
+                )
+            )
+        effective_custom_prompt = "\n\n".join(filter(None, [custom_prompt, engagement_hint]))
 
         # Select rotated sender identity for this lead/campaign
         recipient_email = (
@@ -239,6 +257,8 @@ class EmailService:
         
         template_name = None
         chosen_tpl = None  # Will be set if a template is found; used at draft creation for attachment wiring
+        resolved_subject = ""
+        resolved_body = ""
 
         if active_templates:
             # Convert to plain dicts for AI selection
@@ -257,6 +277,17 @@ class EmailService:
             chosen_tpl = next((t for t in active_templates if str(t.id) == chosen_id), active_templates[0])
             template_name = chosen_tpl.name
             logger.info(f"Using template '{chosen_tpl.name}' (id={chosen_tpl.id}) for record {record_id}")
+
+            # Apply optional per-template sender company & person name overrides (e.g. Gokul from Tech / Automation)
+            from app.api.templates import apply_template_company_override, apply_template_sender_override
+            tpl_company_name = ((chosen_tpl.document_config or {}).get("company_name") or "").strip()
+            tpl_sender_name = ((chosen_tpl.document_config or {}).get("sender_name") or "").strip()
+            soul, sender_company, company_instr = apply_template_company_override(
+                soul, sender_company, tpl_company_name
+            )
+            sender_name, tpl_body_for_render, sender_instr = apply_template_sender_override(
+                sender_name, tpl_sender_name, chosen_tpl.body or "", effective_company=sender_company
+            )
 
             # Resolve {{var}} tokens in template before passing to AI
             # This ensures sender_first_name, company_name etc. are real values,
@@ -317,12 +348,49 @@ class EmailService:
                 "outreach_angle":        (website_audit or {}).get("outreach_angle", ""),
             }
             resolved_subject = _substitute_vars(chosen_tpl.subject or "", subst_ctx)
-            resolved_body    = _substitute_vars(chosen_tpl.body or "", subst_ctx)
+            resolved_body    = _substitute_vars(tpl_body_for_render, subst_ctx)
+
+            # Replied follow-ups (negative closure or positive reply) use dedicated reply-safe
+            # scaffolds so cold/unopened CTA & "No Thanks" lines never leak into reply emails.
+            if engagement_signal in ("negative_closure", "reengaged_reply"):
+                tpl_lines = [ln.strip() for ln in (tpl_body_for_render or "").splitlines() if ln.strip()]
+                tpl_signoff = tpl_lines[-1] if tpl_lines else ""
+                if tpl_sender_name:
+                    reply_signoff = tpl_sender_name
+                elif tpl_signoff and "{{" not in tpl_signoff and "{[" not in tpl_signoff and len(tpl_signoff) <= 40:
+                    reply_signoff = tpl_signoff
+                else:
+                    reply_signoff = sender_first or "The Team"
+                if engagement_signal == "negative_closure":
+                    resolved_subject = _substitute_vars(
+                        "{[ai: write a 3-5 word polite closing subject for {{company_name}}; no dashes or exclamation marks]}",
+                        subst_ctx,
+                    )
+                    resolved_body = _substitute_vars(
+                        "{{greeting}}\n\n"
+                        "{[ai: write 1-2 brief respectful sentences thanking them for letting you know and confirming you will not follow up with more emails]}\n\n"
+                        "{[ai: write 1 concise optional reference sentence sharing a single matched verified HTTPS URL from COMPANY SOUL catalog_items for {{company_name}} in case priorities ever change later, plus a brief warm closing sentence; NO meeting ask and NO No Thanks line]}\n\n"
+                        f"Best regards,\n{reply_signoff}",
+                        subst_ctx,
+                    )
+                else:
+                    resolved_subject = _substitute_vars(
+                        "{[ai: write a 3-6 word direct subject responding to their reply for {{company_name}}; no dashes or exclamation marks]}",
+                        subst_ctx,
+                    )
+                    resolved_body = _substitute_vars(
+                        "{{greeting}}\n\n"
+                        "{[ai: write 1 warm sentence thanking them for reaching back out and directly addressing what they wrote in their reply]}\n\n"
+                        "{[ai: write 1-2 concise sentences connecting their inquiry to our matched offering for {{company_name}} with a single verified HTTPS URL from COMPANY SOUL catalog_items]}\n\n"
+                        "Would a quick 15-minute call this week work to go through this together?\n\n"
+                        f"Best regards,\n{reply_signoff}",
+                        subst_ctx,
+                    )
 
             # Read template-level body_instruction from document_config (stored there to avoid migration)
             tpl_body_instruction = (chosen_tpl.document_config or {}).get("body_instruction", "") or ""
             # If caller also passed a body_instruction (e.g. from regenerate request), combine both
-            combined_body_instruction = " | ".join(filter(None, [tpl_body_instruction, body_instruction]))
+            combined_body_instruction = " | ".join(filter(None, [tpl_body_instruction, body_instruction, company_instr, sender_instr]))
 
             # Template-based generation
             email_data = await bedrock_ai.generate_outreach_email(
@@ -334,7 +402,7 @@ class EmailService:
                 activity_notes=activity_notes,
                 email_type=email_type,
                 tone=chosen_tpl.tone or tone,
-                custom_prompt=custom_prompt,
+                custom_prompt=effective_custom_prompt,
                 body_instruction=combined_body_instruction,
                 pipeline_stage=str(pipeline_stage),
                 sender_name=sender_name,
@@ -358,7 +426,7 @@ class EmailService:
                 activity_notes=activity_notes,
                 email_type=email_type,
                 tone=tone,
-                custom_prompt=custom_prompt,
+                custom_prompt=effective_custom_prompt,
                 pipeline_stage=str(pipeline_stage),
                 sender_name=sender_name,
                 sender_company=sender_company,
@@ -390,7 +458,7 @@ class EmailService:
         if not spam_res["passed"] and bedrock_ai.is_configured:
             feedback = "; ".join((spam_res.get("blocking_reasons") or []) + (spam_res.get("warnings") or []))
             retry_prompt = (
-                f"{custom_prompt}\n" if custom_prompt else ""
+                f"{effective_custom_prompt}\n" if effective_custom_prompt else ""
             ) + f"STRICT ANTI-SPAM REWRITE: Fix these spam issues without promotional words or fake Re:/Fwd:: {feedback}"
             try:
                 retry_data = await bedrock_ai.generate_outreach_email(
@@ -403,6 +471,7 @@ class EmailService:
                     email_type=email_type,
                     tone=chosen_tpl.tone if chosen_tpl is not None and chosen_tpl.tone else tone,
                     custom_prompt=retry_prompt,
+                    body_instruction=combined_body_instruction if chosen_tpl is not None else body_instruction,
                     pipeline_stage=str(pipeline_stage),
                     sender_name=sender_name,
                     sender_company=sender_company,
@@ -452,6 +521,8 @@ class EmailService:
                 "standalone": used_local_lead,
                 "recipient_email": lead_data.get("email", ""),
                 "recipient_name": lead_data.get("name", ""),
+                "engagement_signal": engagement_signal,
+                "clicked_urls": clicked_urls,
             },
             ai_metadata={
                 "personalization_notes": email_data.get("personalization_notes", ""),
@@ -465,6 +536,8 @@ class EmailService:
                 "spam_warnings": spam_res["warnings"],
                 "website_quality": (website_audit or {}).get("quality_status"),
                 "website_score": (website_audit or {}).get("score"),
+                "engagement_signal": engagement_signal,
+                "clicked_urls": clicked_urls,
             },
             status="draft",
             created_by=user_id,
@@ -473,6 +546,15 @@ class EmailService:
         )
 
         db.add(draft)
+        if local_lead is not None and engagement_signal in ("negative_closure", "reengaged_click", "reengaged_reply"):
+            cf = dict(local_lead.custom_fields or {})
+            nst = dict(cf.get("_neg_followup_state") or {})
+            nst["stage"] = "closure_drafted" if engagement_signal == "negative_closure" else "reengaged_drafted"
+            nst["draft_id"] = str(draft.id) if draft.id else ""
+            nst["drafted_at"] = datetime.now(timezone.utc).isoformat()
+            cf["_neg_followup_state"] = nst
+            local_lead.custom_fields = cf
+            flag_modified(local_lead, "custom_fields")
         await db.flush()
 
         # (AI tokens are now automatically logged by the AOP decorator @auto_bill_ai_tokens)
@@ -1321,3 +1403,111 @@ class EmailService:
             {"version": e.version, "email_type": e.email_type, "subject": e.subject, "body": e.body, "tone": e.tone, "status": e.status, "sent_at": e.sent_at.replace(tzinfo=timezone.utc).isoformat() if e.sent_at else None}
             for e in result.scalars().all()
         ]
+
+    @staticmethod
+    async def _build_followup_engagement_context(
+        db: AsyncSession,
+        record_id: UUID,
+        client_id: UUID,
+        lead_data: Dict[str, Any],
+        neg_state: Optional[Dict[str, Any]] = None,
+    ) -> tuple[str, List[str], str]:
+        """Inspect prior open/click/re-engagement tracking state to give follow-up AI prompts a distinct trigger angle."""
+        comp = (
+            lead_data.get("company_name")
+            or lead_data.get("company")
+            or lead_data.get("column00")
+            or "their team"
+        )
+        if isinstance(neg_state, dict):
+            stage = neg_state.get("stage")
+            if stage == "closure_pending":
+                hint = (
+                    f"ENGAGEMENT TRIGGER = SOFT NEGATIVE REPLY CLOSURE (Final 1-Time Note).\n"
+                    f"The prospect at {comp} politely declined earlier. Write a brief, respectful 2-3 sentence closing follow-up:\n"
+                    f"1. Thank them for letting you know and clearly state you won't bother them with any more follow-up emails.\n"
+                    f"2. Share ONE single relevant resource link from our solutions for {comp} in case priorities ever change later.\n"
+                    f"3. Do NOT ask for a meeting/call, do NOT include 'No Thanks', and never use em-dashes (—)."
+                )
+                return ("negative_closure", [], hint)
+
+            if stage in ("reengaged_pending", "reengaged_drafted"):
+                trigger = neg_state.get("trigger")
+                if trigger == "click":
+                    curl = str(neg_state.get("clicked_url") or "").strip()
+                    clicked_list = [curl] if curl else []
+                    url_note = f" ({curl})" if curl else ""
+                    hint = (
+                        f"ENGAGEMENT TRIGGER = RE-ENGAGED VIA LINK CLICK{url_note} AFTER EARLIER DECLINE.\n"
+                        f"This prospect previously declined, then just explored our link{url_note}. "
+                        f"Never mention tracking or say 'I saw you clicked' or bring up that they said no earlier. "
+                        f"Open with a helpful operational insight tied directly to the solution on {curl or 'that page'} for {comp}, "
+                        f"include that link naturally, and ask if a quick 15-minute walkthrough this week would help. Never use em-dashes (—)."
+                    )
+                    return ("reengaged_click", clicked_list, hint)
+                if trigger == "reply":
+                    rsnip = str(neg_state.get("reply_snippet") or "").strip()
+                    hint = (
+                        f"ENGAGEMENT TRIGGER = RE-ENGAGED VIA NEW POSITIVE REPLY.\n"
+                        f"This prospect previously paused outreach, then just replied with renewed interest: '{rsnip}'. "
+                        f"Write a warm, direct reply addressing their message for {comp}, include a single verified HTTPS link, and propose a brief 15-minute call. "
+                        f"Do NOT include 'No Thanks' opt-out wording, and never use em-dashes (—)."
+                    )
+                    return ("reengaged_reply", [], hint)
+
+        events = (await db.execute(
+            select(EmailTrackingEvent)
+            .where(
+                EmailTrackingEvent.record_id == record_id,
+                EmailTrackingEvent.client_id == client_id,
+            )
+            .order_by(EmailTrackingEvent.created_at.desc())
+            .limit(30)
+        )).scalars().all()
+
+        ev_types = {e.event_type for e in events}
+        clicked_urls: List[str] = []
+        for e in events:
+            if e.event_type == "click":
+                edata = e.event_data if isinstance(e.event_data, dict) else {}
+                u = str(
+                    edata.get("link_url")
+                    or edata.get("url")
+                    or edata.get("target_url")
+                    or edata.get("original_url")
+                    or ""
+                ).strip()
+                if u and u not in clicked_urls:
+                    clicked_urls.append(u)
+
+        if "click" in ev_types:
+            url_note = f" ({', '.join(clicked_urls[:2])})" if clicked_urls else ""
+            hint = (
+                f"ENGAGEMENT TRIGGER = LINK CLICKED{url_note} (High Intent).\n"
+                f"Tailor this follow-up distinctly for a prospect who explored our link{url_note}: "
+                f"do NOT use 'Thanks for taking a look' or 'following up on my earlier note' and never say 'I saw you clicked' or mention tracking. "
+                f"Instead, open directly with a sharp operational observation or industry challenge tied to that clicked solution for {comp}. "
+                f"Then in sentence 2 explain how that specific offering (<Product> ({clicked_urls[0] if clicked_urls else 'matched URL'})) enables concrete capabilities ideal for {comp}'s workflow, "
+                f"and end with: 'Would a quick 15-minute walkthrough of <Offering> work for you and your team this week?' Never use em-dashes (—)."
+            )
+            return ("click", clicked_urls, hint)
+
+        if "open" in ev_types:
+            hint = (
+                f"ENGAGEMENT TRIGGER = EMAIL OPENED (No Click Yet).\n"
+                f"Tailor this follow-up distinctly for a prospect who viewed Email #1 without clicking: "
+                f"never say 'I saw you opened', 'noticed you opened', or mention tracking. "
+                f"Open warmly like 'Thanks for taking a look at our earlier note, I wanted to follow up with a more specific angle on how we could support {comp}'s operations.' "
+                f"Then go beyond Email #1 by detailing concrete custom operational tools or capabilities we build for {comp}'s industry (e.g. portals, dashboards, automation) ending with 'See our work here: <matched URL>', "
+                f"and end with: 'Would a quick 15-minute overview this week work for you and your team?' Never use em-dashes (—)."
+            )
+            return ("open", [], hint)
+
+        hint = (
+            f"ENGAGEMENT TRIGGER = UNOPENED (Buried in Inbox).\n"
+            f"Tailor this follow-up distinctly for a prospect who did not open Email #1: "
+            f"write a noticeably fresh, curiosity-driven short subject line (without Re:), "
+            f"open with a brief low-friction bump noting our earlier email may have been buried in a busy inbox, give one concise tailored value hook "
+            f"for {comp} with our matched custom-tailored solution URL, and end with: 'Would a quick 15-minute overview this week work for you and your team?' Never use em-dashes (—)."
+        )
+        return ("unopened", [], hint)

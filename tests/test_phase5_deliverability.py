@@ -182,6 +182,26 @@ class TestPhase5Deliverability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(added), 0)
         mock_db.flush.assert_not_awaited()
 
+    async def test_process_bounce_dsn_does_not_readd_deleted_suppression_for_old_bounce(self):
+        mock_db = AsyncMock()
+        added = []
+        mock_db.add = MagicMock(side_effect=lambda o: added.append(o))
+
+        r_job = MagicMock(); r_job.scalar_one_or_none.return_value = None
+        r_sup = MagicMock(); r_sup.scalar_one_or_none.return_value = None
+        r_bounced = MagicMock(); r_bounced.scalar_one_or_none.return_value = uuid.uuid4()
+        mock_db.execute.side_effect = [r_job, r_sup, r_bounced]
+
+        ok = await WarmupService.process_bounce_dsn(
+            mock_db,
+            self.sender,
+            {"bounced_email": "badlead@dead-corp.com", "diagnostic_code": "550 5.1.1 User unknown"},
+        )
+
+        self.assertFalse(ok)
+        self.assertEqual(len(added), 0)
+        mock_db.flush.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

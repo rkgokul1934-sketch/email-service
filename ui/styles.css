@@ -18,8 +18,10 @@
 
 * { box-sizing: border-box; }
 
-body {
+html, body {
   margin: 0;
+  height: 100%;
+  overflow: hidden;
   font-family: var(--font);
   background: var(--bg);
   color: var(--text);
@@ -31,13 +33,19 @@ body {
 
 .app-shell {
   display: flex;
-  min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
 }
 
 /* Sidebar */
 .sidebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
   width: 245px;
-  flex-shrink: 0;
+  overflow: hidden;
+  z-index: 20;
   background: var(--surface);
   border-right: 1px solid var(--border);
   display: flex;
@@ -73,6 +81,9 @@ body {
   flex-direction: column;
   gap: 4px;
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .nav-btn {
@@ -142,8 +153,11 @@ body {
 
 /* Main area */
 .main-area {
+  margin-left: 245px;
   flex: 1;
   min-width: 0;
+  height: 100vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
 }
@@ -597,9 +611,11 @@ pre.json-box {
 }
 
 @media (max-width: 880px) {
-  .app-shell { flex-direction: column; }
-  .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border); }
-  .nav-tabs { flex-direction: row; flex-wrap: wrap; }
+  html, body { height: auto; overflow: auto; }
+  .app-shell { flex-direction: column; height: auto; overflow: visible; }
+  .sidebar { position: static; width: 100%; height: auto; overflow: visible; border-right: none; border-bottom: 1px solid var(--border); }
+  .main-area { margin-left: 0; height: auto; overflow: visible; }
+  .nav-tabs { flex-direction: row; flex-wrap: wrap; overflow: visible; }
   .nav-btn { width: auto; }
 }
 

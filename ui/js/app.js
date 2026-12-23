@@ -1,6 +1,7 @@
 import { state, loadConfig, saveConfig, decodeJwt, apiFetch, closeModal, toast } from "./api.js";
 import { renderOverview } from "./tabs/overview.js";
 import { renderEmails } from "./tabs/emails.js";
+import { renderReplies } from "./tabs/replies.js";
 import { renderLeads } from "./tabs/leads.js";
 import { renderSenders } from "./tabs/senders.js";
 import { renderWarmup } from "./tabs/warmup.js";
@@ -14,6 +15,7 @@ import { renderTracking } from "./tabs/tracking.js";
 const TABS = {
   overview: renderOverview,
   emails: renderEmails,
+  replies: renderReplies,
   leads: renderLeads,
   senders: renderSenders,
   warmup: renderWarmup,

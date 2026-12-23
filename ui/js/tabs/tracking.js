@@ -18,8 +18,17 @@ export async function renderTracking(container) {
         </div>
         <div class="form-grid" style="margin-bottom:12px">
           <div class="form-group" style="grid-column:1 / -1">
-            <label>Tracking ID or Send Job UUID*</label>
-            <input id="trk-id" placeholder="e.g. UUID from email_send_jobs.tracking_id" />
+            <label>Select Lead / Email*</label>
+            <div style="display:flex;gap:8px;align-items:center">
+              <select id="trk-lead-select" style="flex:1">
+                <option value="">Loading leads &amp; sent emails…</option>
+              </select>
+              <button type="button" id="trk-refresh-leads-btn" class="btn btn-xs" title="Reload leads">↻</button>
+            </div>
+          </div>
+          <div class="form-group" style="grid-column:1 / -1">
+            <label>Tracking ID / Send Job UUID (auto-filled)</label>
+            <input id="trk-id" placeholder="Select a lead above or paste UUID manually" />
           </div>
           <div class="form-group" style="grid-column:1 / -1">
             <label>Destination URL (for click test)</label>
@@ -79,6 +88,102 @@ export async function renderTracking(container) {
       <div id="tl-out" style="margin-top:10px"></div>
     </div>
   `;
+
+  let trackedEmails = [];
+
+  function extractDestinationUrl(body) {
+    const html = String(body || "");
+    const wrapped = html.match(/\/t\/c\/[^"'\s]+\?[^"'\s]*\burl=([^"'\s&]+)/i);
+    if (wrapped && wrapped[1]) {
+      try {
+        return decodeURIComponent(wrapped[1]);
+      } catch (_) {}
+    }
+    const urls = html.match(/https?:\/\/[^\s"'<>]+/gi) || [];
+    const nonTracking = urls.find((u) => !/\/t\/[ocu]\//i.test(u));
+    return nonTracking || "";
+  }
+
+  function applySelectedTracking(tid, destUrl = "") {
+    const cleanTid = (tid || "").trim();
+    document.getElementById("trk-id").value = cleanTid;
+    if (cleanTid) {
+      document.getElementById("te-tid").value = cleanTid;
+      document.getElementById("tl-tid").value = cleanTid;
+    }
+    if (destUrl) {
+      document.getElementById("trk-url").value = destUrl;
+      document.getElementById("te-url").value = destUrl;
+    }
+  }
+
+  async function loadLeadTrackingOptions() {
+    const sel = document.getElementById("trk-lead-select");
+    if (!sel) return;
+    sel.innerHTML = `<option value="">Loading leads &amp; sent emails…</option>`;
+    try {
+      const data = await apiFetch(`/api/emails/all${qs({ page: 1, page_size: 200 })}`);
+      const all = Array.isArray(data.emails) ? data.emails : [];
+      trackedEmails = all
+        .map((em) => {
+          const tid =
+            em.tracking_id ||
+            (em.ai_metadata && em.ai_metadata.tracking_id) ||
+            (em.context_snapshot && em.context_snapshot.tracking_id) ||
+            "";
+          return { ...em, _tid: String(tid || "").trim() };
+        })
+        .filter((em) => em._tid);
+
+      // Show sent emails first, then most recent
+      trackedEmails.sort((a, b) => {
+        const aSent = a.status === "sent" ? 0 : 1;
+        const bSent = b.status === "sent" ? 0 : 1;
+        return aSent - bSent;
+      });
+
+      if (!trackedEmails.length) {
+        sel.innerHTML = `<option value="">No tracked emails found yet (paste UUID below)</option>`;
+        return;
+      }
+
+      const prevTid = document.getElementById("trk-id").value.trim();
+      sel.innerHTML = `<option value="">-- Select a Lead / Email (${trackedEmails.length}) --</option>` +
+        trackedEmails
+          .map((em, idx) => {
+            const name = em.recipient_name || em.record_name || "";
+            const email = em.recipient_email || "unknown";
+            const who = name && name.toLowerCase() !== "unknown lead" ? `${name} <${email}>` : email;
+            const subj = (em.subject || "").slice(0, 48);
+            const stats = `👁${em.opens || 0} 🖱${em.clicks || 0} 💬${em.replies || 0}`;
+            const label = `${who} · v${em.version || 1} ${em.email_type || "email"} [${em.status}] (${stats}) — ${subj}`;
+            return `<option value="${esc(em._tid)}" data-idx="${idx}">${esc(label)}</option>`;
+          })
+          .join("");
+
+      if (prevTid && trackedEmails.some((e) => e._tid === prevTid)) {
+        sel.value = prevTid;
+      } else {
+        // Default to the most recent sent email (or first available) for convenience
+        const first = trackedEmails[0];
+        sel.value = first._tid;
+        applySelectedTracking(first._tid, extractDestinationUrl(first.body));
+      }
+    } catch (e) {
+      sel.innerHTML = `<option value="">Unable to load leads (paste UUID below)</option>`;
+    }
+  }
+
+  document.getElementById("trk-lead-select").onchange = (ev) => {
+    const tid = ev.target.value;
+    const opt = ev.target.selectedOptions && ev.target.selectedOptions[0];
+    const idx = opt ? Number(opt.dataset.idx) : -1;
+    const em = Number.isInteger(idx) && idx >= 0 ? trackedEmails[idx] : null;
+    applySelectedTracking(tid, em ? extractDestinationUrl(em.body) : "");
+  };
+
+  document.getElementById("trk-refresh-leads-btn").onclick = () => loadLeadTrackingOptions();
+  loadLeadTrackingOptions();
 
   document.getElementById("trk-open-btn").onclick = async () => {
     const tid = document.getElementById("trk-id").value.trim();

@@ -31,6 +31,58 @@ function getAllTimezones() {
   return COMMON_TIMEZONES;
 }
 
+const SUNDAY_TO_THURSDAY_ZONES = new Set([
+  "Asia/Riyadh",
+  "Asia/Qatar",
+  "Asia/Kuwait",
+  "Asia/Bahrain",
+  "Asia/Muscat",
+]);
+
+function getRegionalWorkingHours(tz) {
+  const z = String(tz || "Asia/Kolkata").trim();
+  if (SUNDAY_TO_THURSDAY_ZONES.has(z)) {
+    return {
+      start: "08:00",
+      end: "17:00",
+      days: ["sun", "mon", "tue", "wed", "thu"],
+    };
+  }
+  if (z === "Asia/Dubai" || z === "Asia/Kolkata" || z === "Asia/Singapore" || z === "Asia/Tokyo") {
+    return {
+      start: "09:00",
+      end: "18:00",
+      days: ["mon", "tue", "wed", "thu", "fri"],
+    };
+  }
+  if (z === "Europe/London") {
+    return {
+      start: "09:00",
+      end: "17:30",
+      days: ["mon", "tue", "wed", "thu", "fri"],
+    };
+  }
+  if (z.startsWith("Europe/")) {
+    return {
+      start: "08:30",
+      end: "17:30",
+      days: ["mon", "tue", "wed", "thu", "fri"],
+    };
+  }
+  if (z.startsWith("America/") || z.startsWith("Australia/") || z.startsWith("Pacific/")) {
+    return {
+      start: "09:00",
+      end: "17:00",
+      days: ["mon", "tue", "wed", "thu", "fri"],
+    };
+  }
+  return {
+    start: "09:00",
+    end: "18:00",
+    days: ["mon", "tue", "wed", "thu", "fri"],
+  };
+}
+
 function getTzOffsetLabel(tz) {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -216,6 +268,19 @@ export async function renderPolicy(container) {
       </div>
 
       <hr class="section-divider" />
+      <h4 class="policy-section-title">Follow-Up Sequence &amp; Reply Rules</h4>
+      <div class="form-grid">
+        <label class="checkbox-row"><input id="pf-en" type="checkbox" /> Enable Automated Follow-Up Sequence</label>
+        <div class="form-group"><label>Follow-Up After Click (Days)</label><input id="pf-click-d" type="number" min="0" step="0.5" value="1" /></div>
+        <div class="form-group"><label>Follow-Up After Open (Days)</label><input id="pf-open-d" type="number" min="0" step="0.5" value="2" /></div>
+        <div class="form-group"><label>Follow-Up If Unopened (Days)</label><input id="pf-noopen-d" type="number" min="0" step="0.5" value="3" /></div>
+        <div class="form-group"><label>Re-Engagement After (Days)</label><input id="pf-reeng-d" type="number" min="1" step="1" value="14" /></div>
+        <label class="checkbox-row"><input id="pf-neg-close" type="checkbox" /> Send 1 Closing Mail on Soft Negative, Then Stop</label>
+        <label class="checkbox-row"><input id="pf-re-click" type="checkbox" /> Re-Engage Stopped Lead on Link Click</label>
+        <label class="checkbox-row"><input id="pf-re-reply" type="checkbox" /> Re-Engage Stopped Lead on Positive Reply</label>
+      </div>
+
+      <hr class="section-divider" />
       <h4 class="policy-section-title">Sending Window &amp; Rate Limits</h4>
       <div class="form-grid">
         <label class="checkbox-row"><input id="pw-en" type="checkbox" /> Enforce Sending Window</label>
@@ -226,8 +291,8 @@ export async function renderPolicy(container) {
         <div class="form-group"><label>Start Time</label><input id="pw-start" type="time" value="09:00" step="60" /></div>
         <div class="form-group"><label>End Time</label><input id="pw-end" type="time" value="18:00" step="60" /></div>
         <label class="checkbox-row" style="grid-column:1 / -1">
-          <input id="pw-auto-ref" type="checkbox" checked />
-          Auto-update Start/End times from Indian Time (IST) when Timezone changes
+          <input id="pw-auto-ref" type="checkbox" />
+          Convert from Indian Time (IST) instead of using the selected region's corporate working hours
         </label>
         <div class="form-group"><label>IST Reference Start (Asia/Kolkata)</label><input id="pw-ref-start" type="time" value="09:00" step="60" /></div>
         <div class="form-group"><label>IST Reference End (Asia/Kolkata)</label><input id="pw-ref-end" type="time" value="18:00" step="60" /></div>
@@ -327,6 +392,17 @@ export async function renderPolicy(container) {
     }
   }
 
+  function applyRegionalWorkingHours(rawTz) {
+    const reg = getRegionalWorkingHours(rawTz);
+    document.getElementById("pw-start").value = reg.start;
+    document.getElementById("pw-end").value = reg.end;
+    const daySet = new Set(reg.days);
+    document.querySelectorAll("input[data-win-day]").forEach((cb) => {
+      cb.checked = daySet.has(cb.dataset.winDay);
+    });
+    updateWindowPreview();
+  }
+
   function applyReferenceToSelectedTimezone() {
     const tz = tzSel.value || "Asia/Kolkata";
     const refStart = formatHHMM(document.getElementById("pw-ref-start").value, 9);
@@ -377,7 +453,14 @@ export async function renderPolicy(container) {
     if (document.getElementById("pw-auto-ref").checked) {
       applyReferenceToSelectedTimezone();
     } else {
-      updateWindowPreview();
+      applyRegionalWorkingHours(tzSel.value);
+    }
+  });
+  document.getElementById("pw-auto-ref").addEventListener("change", () => {
+    if (document.getElementById("pw-auto-ref").checked) {
+      applyReferenceToSelectedTimezone();
+    } else {
+      applyRegionalWorkingHours(tzSel.value);
     }
   });
   document.getElementById("pw-ref-start").addEventListener("input", () => {
@@ -413,6 +496,7 @@ export async function renderPolicy(container) {
     const rl = policy.rate_limits || {};
     const rot = policy.rotation || {};
     const ai = policy.ai_customization || {};
+    const fua = policy.follow_up_automation || {};
 
     document.getElementById("pd-spam-en").checked = cr.spam_check_enabled !== false;
     document.getElementById("pd-spam-max").value = cr.max_spam_score ?? 60;
@@ -451,7 +535,7 @@ export async function renderPolicy(container) {
     const baseRef = sws.base_reference || {};
     document.getElementById("pw-en").checked = Boolean(sw.enabled || sws.enabled);
     setTimezoneValue(sws.timezone || sw.timezone || "Asia/Kolkata");
-    document.getElementById("pw-auto-ref").checked = baseRef.auto_convert !== false;
+    document.getElementById("pw-auto-ref").checked = baseRef.mode === "ist_convert";
     document.getElementById("pw-ref-start").value = formatHHMM(baseRef.start, 9);
     document.getElementById("pw-ref-end").value = formatHHMM(baseRef.end, 18);
     document.getElementById("pw-start").value = formatHHMM(win0.start, sw.start_hour ?? 9);
@@ -485,6 +569,15 @@ export async function renderPolicy(container) {
     document.getElementById("pai-en").checked = ai.enabled !== false;
     document.getElementById("pai-tone").value = ai.default_tone || "professional";
     document.getElementById("pai-prompt").value = ai.custom_prompt || "";
+
+    document.getElementById("pf-en").checked = fua.enabled !== false;
+    document.getElementById("pf-click-d").value = fua.after_click_days ?? 1;
+    document.getElementById("pf-open-d").value = fua.after_open_days ?? 2;
+    document.getElementById("pf-noopen-d").value = fua.after_no_open_days ?? 3;
+    document.getElementById("pf-reeng-d").value = fua.re_engagement_days ?? 14;
+    document.getElementById("pf-neg-close").checked = fua.negative_closure_enabled !== false;
+    document.getElementById("pf-re-click").checked = fua.reengage_on_click !== false;
+    document.getElementById("pf-re-reply").checked = fua.reengage_on_positive_reply !== false;
   }
 
   function collectPolicyFromForm() {
@@ -569,6 +662,7 @@ export async function renderPolicy(container) {
       windows: [{ days: winDays, start: startStr, end: endStr }],
       base_reference: {
         auto_convert: document.getElementById("pw-auto-ref").checked,
+        mode: document.getElementById("pw-auto-ref").checked ? "ist_convert" : "regional_hours",
         timezone: "Asia/Kolkata",
         start: formatHHMM(document.getElementById("pw-ref-start").value, 9),
         end: formatHHMM(document.getElementById("pw-ref-end").value, 18),
@@ -596,6 +690,17 @@ export async function renderPolicy(container) {
       enabled: document.getElementById("pai-en").checked,
       default_tone: document.getElementById("pai-tone").value,
       custom_prompt: document.getElementById("pai-prompt").value.trim(),
+    };
+    base.follow_up_automation = {
+      ...(base.follow_up_automation || {}),
+      enabled: document.getElementById("pf-en").checked,
+      after_click_days: Math.max(0, Number(document.getElementById("pf-click-d").value) || 0),
+      after_open_days: Math.max(0, Number(document.getElementById("pf-open-d").value) || 0),
+      after_no_open_days: Math.max(0, Number(document.getElementById("pf-noopen-d").value) || 0),
+      re_engagement_days: Math.max(1, Number(document.getElementById("pf-reeng-d").value) || 14),
+      negative_closure_enabled: document.getElementById("pf-neg-close").checked,
+      reengage_on_click: document.getElementById("pf-re-click").checked,
+      reengage_on_positive_reply: document.getElementById("pf-re-reply").checked,
     };
     return base;
   }

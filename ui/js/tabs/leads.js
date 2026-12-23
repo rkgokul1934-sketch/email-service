@@ -95,8 +95,8 @@ export async function renderLeads(container) {
                     const cf = l.custom_fields || {};
                     const rawSite = cf.website || cf.website_url || cf.company_website || cf.url || cf.domain || cf.site || "";
                     let auditHtml = rawSite
-                      ? `<span class="stat-sub">${esc(String(rawSite).replace(/^https?:\/\//i, "").slice(0, 32))}</span><br/><span class="stat-sub">Auto before AI draft</span>`
-                      : `<span class="stat-sub">Auto before AI draft</span>`;
+                      ? `<span class="stat-sub">${esc(String(rawSite).replace(/^https?:\/\//i, "").slice(0, 32))}</span><br/><span class="badge badge-blue">Auto-analyzing…</span>`
+                      : `<span class="stat-sub">Auto-analyzing…</span>`;
                     if (a) {
                       const isBad = a.quality_status === "needs_improvement";
                       const badgeCls = isBad ? "badge-yellow" : "badge-green";
@@ -285,6 +285,21 @@ export async function renderLeads(container) {
     };
   }
 
+  let _auditPollTimer = null;
+  function scheduleAuditRefresh() {
+    if (_auditPollTimer) clearTimeout(_auditPollTimer);
+    let checks = 0;
+    const tick = async () => {
+      if (!document.getElementById("ld-list")) return;
+      checks += 1;
+      await loadLeads();
+      if (checks < 6) {
+        _auditPollTimer = setTimeout(tick, 4000);
+      }
+    };
+    _auditPollTimer = setTimeout(tick, 3500);
+  }
+
   document.getElementById("ld-create-form").onsubmit = async (e) => {
     e.preventDefault();
     try {
@@ -302,10 +317,11 @@ export async function renderLeads(container) {
           custom_fields: website ? { website } : {},
         },
       });
-      toast("Lead saved", "success");
+      toast("Lead saved — analyzing website automatically", "success");
       document.getElementById("ld-create-form").reset();
       document.getElementById("ld-consent").checked = true;
-      loadLeads();
+      await loadLeads();
+      scheduleAuditRefresh();
     } catch (err) {
       toast(err.message, "error");
     }
@@ -338,9 +354,10 @@ export async function renderLeads(container) {
     try {
       const res = await apiFetch("/api/leads/import-file", { method: "POST", body: fd, isFormData: true });
       showImportSummary(res, "Spreadsheet Import Complete");
-      toast(`Imported ${res.imported} lead(s), queued ${res.queued ?? 0} for AI draft`, "success");
+      toast(`Imported ${res.imported} lead(s) — analyzing websites automatically`, "success");
       inp.value = "";
-      loadLeads();
+      await loadLeads();
+      if (res.imported > 0) scheduleAuditRefresh();
     } catch (err) {
       toast(err.message, "error");
     }
@@ -367,9 +384,10 @@ export async function renderLeads(container) {
         body: { project_id: state.projectId || null, leads },
       });
       showImportSummary(res, "Bulk Paste Import Complete");
-      toast(`Imported ${res.imported} lead(s) (skipped ${res.skipped})`, "success");
+      toast(`Imported ${res.imported} lead(s) — analyzing websites automatically`, "success");
       document.getElementById("ld-bulk-txt").value = "";
-      loadLeads();
+      await loadLeads();
+      if (res.imported > 0) scheduleAuditRefresh();
     } catch (err) {
       toast(err.message, "error");
     }

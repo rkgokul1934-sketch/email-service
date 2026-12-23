@@ -130,6 +130,17 @@ DEFAULT_POLICY = {
         "custom_prompt": "",
         "default_tone": "professional",
     },
+    # Follow-up timing & negative-reply / re-engagement automation
+    "follow_up_automation": {
+        "enabled": True,
+        "after_click_days": 1,
+        "after_open_days": 2,
+        "after_no_open_days": 3,
+        "re_engagement_days": 14,
+        "negative_closure_enabled": True,
+        "reengage_on_click": True,
+        "reengage_on_positive_reply": True,
+    },
 }
 
 # ── Preset Policies ──

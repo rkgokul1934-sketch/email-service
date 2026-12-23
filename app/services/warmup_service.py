@@ -150,10 +150,12 @@ class WarmupService:
         for sender in senders:
             try:
                 rescued, opened, replied = await cls._scan_sender_inbox(db, sender)
+                await db.commit()
                 rescued_total += rescued
                 opened_total += opened
                 replied_total += replied
             except Exception as e:
+                await db.rollback()
                 logger.warning(f"IMAP scan failed for {sender.email}: {e}")
 
         if rescued_total > 0 or opened_total > 0:
@@ -308,6 +310,19 @@ class WarmupService:
                                     if fp_res == "OK" and rp_data and isinstance(rp_data[0], tuple):
                                         parsed_reply = cls._parse_inbound_reply_headers(rp_data[0][1], sender.email)
                                         if parsed_reply:
+                                            try:
+                                                b_res, b_data = conn.fetch(r_num, "(BODY.PEEK[TEXT]<0.2500>)")
+                                                if b_res == "OK" and b_data and isinstance(b_data[0], tuple):
+                                                    top_txt = cls._extract_reply_top_text(b_data[0][1])
+                                                    parsed_reply["reply_snippet"] = top_txt[:180]
+                                                    is_hard = cls._is_hard_opt_out_reply_text(top_txt)
+                                                    is_neg = is_hard or cls._is_opt_out_reply_text(top_txt)
+                                                    if not is_neg and top_txt:
+                                                        is_neg = cls._classify_negative_reply_sync(top_txt)
+                                                    parsed_reply["is_opt_out"] = is_neg
+                                                    parsed_reply["is_hard_opt_out"] = is_hard
+                                            except Exception:
+                                                pass
                                             detected_replies.append(parsed_reply)
                         except Exception as rep_err:
                             logger.debug(f"Reply scan note for {sender.email}: {rep_err}")
@@ -479,6 +494,19 @@ class WarmupService:
         if not job and existing_sup:
             return False
 
+        # If this bounce was already recorded on a prior bounced job and the user
+        # manually removed the EmailSuppression row in the UI, do not re-suppress from old DSN scans.
+        if not job and not existing_sup:
+            prior_bounced = (await db.execute(
+                select(EmailSendJob.id).where(
+                    EmailSendJob.sender_id == sender.id,
+                    EmailSendJob.recipient_email == bounced_email,
+                    EmailSendJob.status == "bounced",
+                ).limit(1)
+            )).scalar_one_or_none()
+            if prior_bounced is not None:
+                return False
+
         if not existing_sup:
             db.add(EmailSuppression(
                 client_id=sender.client_id,
@@ -537,13 +565,174 @@ class WarmupService:
             "ref_ids": list(ref_ids),
         }
 
+    @staticmethod
+    def _extract_reply_top_text(raw_body_bytes: bytes) -> str:
+        """Extract only the recipient's top reply text, stripping MIME noise and quoted footer blocks."""
+        import base64 as _b64
+        import html as _html
+        import quopri
+
+        if not raw_body_bytes:
+            return ""
+
+        raw_text = raw_body_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+        # Split CRLF-normalized MIME multipart chunks
+        parts = re.split(r"(?m)^--[^\n]+$\n?", raw_text)
+        chosen_body = ""
+        is_qp = True
+        is_b64 = False
+        for chunk in parts[:4]:
+            c = chunk.strip()
+            if not c:
+                continue
+            hdr_block = ""
+            if re.match(
+                r"^(?:content-type|content-transfer-encoding|content-disposition|mime-version)\s*:",
+                c,
+                flags=re.IGNORECASE,
+            ):
+                split_hdr = re.split(r"\n\s*\n", c, maxsplit=1)
+                hdr_block = split_hdr[0].lower()
+                c = split_hdr[1].strip() if len(split_hdr) > 1 else ""
+            if not c:
+                continue
+            if hdr_block:
+                if "content-type: text/html" in hdr_block and chosen_body:
+                    continue
+                is_qp = "quoted-printable" in hdr_block or not ("7bit" in hdr_block or "8bit" in hdr_block or "base64" in hdr_block)
+                is_b64 = "base64" in hdr_block
+            chosen_body = c
+            if not hdr_block or "text/plain" in hdr_block:
+                break
+
+        body_str = chosen_body or raw_text
+        if is_b64:
+            try:
+                body_str = _b64.b64decode(body_str, validate=False).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+        elif is_qp:
+            try:
+                body_str = quopri.decodestring(body_str.encode("utf-8", errors="replace")).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+
+        body_str = body_str.replace("\r\n", "\n").replace("\r", "\n")
+
+        # Strip HTML tags when only HTML body part was returned
+        if "<div" in body_str.lower() or "<p" in body_str.lower() or "<br" in body_str.lower():
+            body_str = re.split(r'<div[^>]*class=["\'][^"\']*gmail_quote', body_str, maxsplit=1, flags=re.IGNORECASE)[0]
+            body_str = re.sub(r"<br\s*/?>|</p>|</div>", "\n", body_str, flags=re.IGNORECASE)
+            body_str = re.sub(r"<[^>]+>", " ", body_str)
+            body_str = _html.unescape(body_str)
+
+        # Cut multi-line wrapped Gmail/Outlook attribution headers ("On Sun, 20 Dec... <\nemail> wrote:")
+        body_str = re.split(
+            r"(?im)^\s*on\s+(?:mon|tue|wed|thu|fri|sat|sun|\d{1,2}\s+\w+|\w+\s+\d{1,2},?\s+\d{4})[^\n]*(?:\n[^\n]{0,160})?\bwrote:\s*$",
+            body_str,
+            maxsplit=1,
+        )[0]
+
+        kept_lines = []
+        for line in body_str.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith(">"):
+                break
+            if re.match(r"^on .+wrote:\s*$", s, re.IGNORECASE):
+                break
+            if re.match(r"^-{3,}\s*original message\s*-{3,}", s, re.IGNORECASE):
+                break
+            if re.match(r"^from:\s+.+@.+", s, re.IGNORECASE):
+                break
+            kept_lines.append(s)
+        return re.sub(r"\s+", " ", " ".join(kept_lines)).strip()
+
+    @staticmethod
+    def _is_hard_opt_out_reply_text(top_text: str) -> bool:
+        """Detect explicit hard opt-out/unsubscribe/abuse requests that must stop immediately with zero closure mail."""
+        if not top_text:
+            return False
+        low = re.sub(r"\s+", " ", top_text.lower()).strip()
+        return bool(re.search(
+            r"\b(?:"
+            r"unsubscribe|remove me|take me off|opt[\s-]?out|delete my|"
+            r"stop emailing|stop sending|stop contacting|stop reaching|stop messaging|please stop|"
+            r"do not contact|dont contact|don't contact|do not email|dont email|don't email|"
+            r"do not reach|dont reach|don't reach|never contact|leave me alone|"
+            r"wrong person|wrong contact|spam|junk|no more emails"
+            r")\b",
+            low,
+        ))
+
+    @staticmethod
+    def _is_opt_out_reply_text(top_text: str) -> bool:
+        """Detect opt-out or negative/rejection intent inside the prospect's actual reply."""
+        if not top_text:
+            return False
+        if WarmupService._is_hard_opt_out_reply_text(top_text):
+            return True
+        low = re.sub(r"\s+", " ", top_text.lower()).strip()
+        return bool(re.search(
+            r"\b(?:"
+            r"no thanks|no thank you|thanks,?\s*no|nope|pass|decline|declining|"
+            r"(?:no|not|dont|don't|never)\s+(?:interest\w*|intrest\w*|need\w*|relevant|requir\w*|looking|want\w*|fit|necessary|useful|applicable)|"
+            r"already\s+(?:have|using|use|work\w*\s+with|handled|covered)|in[\s-]?house|"
+            r"not\s+(?:at all|really|for us|right now|this time|a priority|looking)|"
+            r"no\s+(?:budget|need|interest|requirement\w*)"
+            r")\b",
+            low,
+        ))
+
+    @staticmethod
+    def _classify_negative_reply_sync(top_text: str) -> bool:
+        """Best-effort AI fallback inside sync IMAP thread to catch subtle negative comments."""
+        try:
+            from app.config import settings
+            if not settings.BEDROCK_API_URL or not settings.BEDROCK_API_KEY:
+                return False
+            import httpx
+            payload = {
+                "model": settings.BEDROCK_MODEL,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Classify the cold-email reply as NEGATIVE or NOT_NEGATIVE. "
+                            "NEGATIVE means rejecting, declining, uninterested, annoyed, complaining, "
+                            "saying they already use another solution, wrong person, or asking to stop. "
+                            "NOT_NEGATIVE means interested, asking for info/call, neutral question, or auto-OOO. "
+                            "Reply with ONE WORD only: NEGATIVE or NOT_NEGATIVE."
+                        ),
+                    },
+                    {"role": "user", "content": top_text[:400]},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 10,
+            }
+            resp = httpx.post(
+                settings.BEDROCK_API_URL,
+                headers={"Authorization": f"Bearer {settings.BEDROCK_API_KEY}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                ans = (resp.json()["choices"][0]["message"]["content"] or "").strip().upper()
+                return ans.startswith("NEGATIVE")
+        except Exception:
+            pass
+        return False
+
     @classmethod
     async def process_inbound_reply(
         cls, db: AsyncSession, sender: SenderIdentity, reply_info: Dict[str, Any]
     ) -> bool:
-        """Mark matching sent job + LocalLead as replied so follow-ups automatically stop."""
+        """Mark matching sent job + LocalLead as replied (and suppress if 'No Thanks' opt-out)."""
         from app.models.local_lead import LocalLead
         from app.models.email_tracking_event import EmailTrackingEvent
+        from app.models.email_suppression import EmailSuppression
 
         from_email = (reply_info.get("from_email") or "").strip().lower()
         ref_ids = set(reply_info.get("ref_ids") or [])
@@ -596,8 +785,17 @@ class WarmupService:
         else:
             already_recorded = bool(meta.get("replied"))
 
+        is_opt_out = bool(reply_info.get("is_opt_out"))
+        snippet = str(reply_info.get("reply_snippet") or ("Replied No Thanks" if is_opt_out else "")).strip()[:200]
+        is_hard_opt_out = bool(reply_info.get("is_hard_opt_out")) or (
+            is_opt_out and cls._is_hard_opt_out_reply_text(snippet)
+        )
         meta["replied"] = True
         meta["replied_at"] = now.isoformat()
+        if is_opt_out:
+            meta["opt_out"] = True
+        else:
+            meta.pop("opt_out", None)
         matched_job.metadata_ = meta
         flag_modified(matched_job, "metadata_")
 
@@ -607,25 +805,139 @@ class WarmupService:
                 LocalLead.email == from_email,
             )
         )).scalars().all()
+
+        neg_action = None  # "hard_stop" | "closure_pending" | "reengage"
+        prior_neg_stages = {
+            (ld.custom_fields or {}).get("_neg_followup_state", {}).get("stage")
+            for ld in leads
+            if isinstance(ld.custom_fields, dict)
+        }
+        existing_neg_sup = (await db.execute(
+            select(EmailSuppression).where(
+                EmailSuppression.client_id == matched_job.client_id,
+                EmailSuppression.email == from_email,
+            )
+        )).scalars().all()
+        had_reply_sup = any(s.source in ("reply_opt_out", "negative_closure_sent") for s in existing_neg_sup)
+
+        fua = {}
+        try:
+            from app.api.policy import get_effective_policy
+            eff_pol = await get_effective_policy(
+                str(matched_job.client_id),
+                str(matched_job.project_id) if matched_job.project_id else None,
+                db=db,
+            )
+            fua = (eff_pol or {}).get("follow_up_automation") or {}
+        except Exception:
+            fua = {}
+
+        if not already_recorded:
+            if is_opt_out:
+                if (
+                    not fua.get("negative_closure_enabled", True)
+                    or is_hard_opt_out
+                    or bool(prior_neg_stages & {
+                        "closure_drafted", "stopped", "reengaged_pending", "reengaged_drafted", "reengaged_sent", "hard_stopped"
+                    })
+                ):
+                    neg_action = "hard_stop"
+                else:
+                    neg_action = "closure_pending"
+            elif (
+                fua.get("reengage_on_positive_reply", True)
+                and (
+                    had_reply_sup
+                    or bool(prior_neg_stages & {
+                        "closure_pending", "closure_drafted", "stopped", "hard_stopped"
+                    })
+                )
+            ):
+                neg_action = "reengage"
+
         for ld in leads:
             ld.replied = True
             ld.replied_at = ld.replied_at or now
+            if neg_action in ("hard_stop", "closure_pending", "reengage"):
+                cf = dict(ld.custom_fields or {})
+                if neg_action == "hard_stop":
+                    cf["_neg_followup_state"] = {
+                        "stage": "hard_stopped",
+                        "snippet": snippet,
+                        "detected_at": now.isoformat(),
+                    }
+                elif neg_action == "closure_pending":
+                    cf["_neg_followup_state"] = {
+                        "stage": "closure_pending",
+                        "snippet": snippet,
+                        "detected_at": now.isoformat(),
+                    }
+                elif neg_action == "reengage":
+                    cf["_neg_followup_state"] = {
+                        "stage": "reengaged_pending",
+                        "trigger": "reply",
+                        "reply_snippet": snippet,
+                        "triggered_at": now.isoformat(),
+                    }
+                ld.custom_fields = cf
+                flag_modified(ld, "custom_fields")
+
+        if neg_action == "hard_stop":
+            if not existing_neg_sup:
+                db.add(EmailSuppression(
+                    client_id=matched_job.client_id,
+                    email=from_email,
+                    reason="unsubscribe",
+                    source="reply_opt_out",
+                    notes=snippet or "Hard opt-out reply",
+                ))
+        elif neg_action == "reengage":
+            for sup_row in existing_neg_sup:
+                if sup_row.source in ("negative_closure_sent", "reply_opt_out"):
+                    await db.delete(sup_row)
 
         if not already_recorded:
-            ev_data = {"source": "imap_reply", "from_email": from_email}
+            ev_data = {"source": "reply_opt_out" if is_opt_out else "imap_reply", "from_email": from_email}
+            if is_opt_out:
+                ev_data["negative_kind"] = "hard" if neg_action == "hard_stop" else "soft"
+            elif neg_action == "reengage":
+                ev_data["reengaged_from_negative"] = True
             if reply_msg_id:
                 ev_data["message_id"] = reply_msg_id
+            if reply_info.get("reply_snippet"):
+                ev_data["reply_snippet"] = str(reply_info["reply_snippet"]).strip()[:300]
+            if reply_info.get("subject"):
+                ev_data["subject"] = str(reply_info["subject"]).strip()[:250]
             db.add(EmailTrackingEvent(
                 client_id=matched_job.client_id,
                 send_job_id=matched_job.id,
                 email_draft_id=matched_job.email_draft_id,
                 record_id=matched_job.record_id,
-                event_type="reply",
+                event_type="unsubscribe" if is_opt_out else "reply",
                 event_data=ev_data,
             ))
 
         await db.flush()
-        logger.info(f"💬 Inbound reply recorded from {from_email} — follow-ups stopped")
+
+        if neg_action in ("closure_pending", "reengage"):
+            try:
+                from app.services.email_queue_service import EmailQueueService
+                target_leads = leads or []
+                for ld in target_leads:
+                    await EmailQueueService.enqueue_if_idle(
+                        record_id=str(ld.id),
+                        project_id=str(ld.project_id or matched_job.project_id),
+                        client_id=str(matched_job.client_id),
+                        email_type="follow_up",
+                        priority=18 if neg_action == "reengage" else 12,
+                    )
+            except Exception as eq_err:
+                logger.debug(f"Deferred follow-up enqueue to periodic scanner ({eq_err})")
+
+        logger.info(
+            f"{'🚫 Opt-out reply' if is_opt_out else '💬 Inbound reply'} recorded from {from_email} "
+            f"(action={neg_action or 'stopped'})"
+        )
         return True
 
     @classmethod
