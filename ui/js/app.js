@@ -32,6 +32,7 @@ function syncTopBar() {
   document.getElementById("cfg-project-id").value = state.projectId;
   document.getElementById("swagger-link").href = `${state.baseUrl}/docs`;
 
+  const appShell = document.querySelector(".app-shell");
   const banner = document.getElementById("jwt-banner");
   const authScreen = document.getElementById("auth-screen");
   const tabContent = document.getElementById("tab-content");
@@ -41,6 +42,7 @@ function syncTopBar() {
 
   const claims = decodeJwt(state.token);
   if (claims) {
+    appShell?.classList.remove("auth-locked");
     authScreen.classList.add("hidden");
     tabContent.classList.remove("hidden");
     userPill.classList.remove("hidden");
@@ -54,6 +56,7 @@ function syncTopBar() {
       <span>Session active</span>
     `;
   } else {
+    appShell?.classList.add("auth-locked");
     authScreen.classList.remove("hidden");
     tabContent.classList.add("hidden");
     userPill.classList.add("hidden");

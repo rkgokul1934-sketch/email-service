@@ -37,6 +37,15 @@ html, body {
   overflow: hidden;
 }
 
+.app-shell.auth-locked .sidebar,
+.app-shell.auth-locked .topbar {
+  display: none;
+}
+
+.app-shell.auth-locked .main-area {
+  margin-left: 0;
+}
+
 /* Sidebar */
 .sidebar {
   position: fixed;
