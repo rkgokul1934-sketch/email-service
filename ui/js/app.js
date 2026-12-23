@@ -145,6 +145,20 @@ function init() {
   document.getElementById("auth-tab-login").onclick = () => switchAuthMode("login");
   document.getElementById("auth-tab-register").onclick = () => switchAuthMode("register");
 
+  document.querySelectorAll("[data-toggle-password]").forEach((btn) => {
+    btn.onclick = () => {
+      const input = document.getElementById(btn.dataset.togglePassword);
+      if (!input) return;
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      btn.querySelector(".icon-eye")?.classList.toggle("hidden", !showing);
+      btn.querySelector(".icon-eye-off")?.classList.toggle("hidden", showing);
+      const label = showing ? "Show password" : "Hide password";
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("title", label);
+    };
+  });
+
   const _nextProjectIdForSession = (prevClientId, nextToken, nextClientId) => {
     const claims = decodeJwt(nextToken);
     const resolvedClientId = nextClientId || claims?.client_id || "";
