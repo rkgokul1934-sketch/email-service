@@ -8,8 +8,18 @@ function validUuidOrEmpty(val) {
   return s && UUID_RE.test(s) ? s : "";
 }
 
+function defaultBaseUrl() {
+  if (typeof window !== "undefined" && window.location) {
+    const { hostname, origin } = window.location;
+    if (hostname && hostname !== "localhost" && hostname !== "127.0.0.1") {
+      return origin.replace(/\/+$/, "");
+    }
+  }
+  return "http://localhost:8001";
+}
+
 export const state = {
-  baseUrl: "http://localhost:8001",
+  baseUrl: defaultBaseUrl(),
   token: "",
   projectId: "",
   clientId: "",
@@ -19,7 +29,16 @@ export const state = {
 export function loadConfig() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-    if (saved.baseUrl) state.baseUrl = saved.baseUrl.replace(/\/+$/, "");
+    if (saved.baseUrl) {
+      const cleaned = saved.baseUrl.replace(/\/+$/, "");
+      const isRemotePage =
+        typeof window !== "undefined" &&
+        window.location?.hostname &&
+        window.location.hostname !== "localhost" &&
+        window.location.hostname !== "127.0.0.1";
+      const isLocalApi = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleaned);
+      state.baseUrl = isRemotePage && isLocalApi ? defaultBaseUrl() : cleaned;
+    }
     if (saved.token) state.token = saved.token;
     state.projectId = validUuidOrEmpty(saved.projectId);
     state.clientId = validUuidOrEmpty(saved.clientId);
@@ -27,7 +46,7 @@ export function loadConfig() {
 }
 
 export function saveConfig({ baseUrl, token, projectId, clientId }) {
-  state.baseUrl = (baseUrl || "http://localhost:8001").trim().replace(/\/+$/, "");
+  state.baseUrl = (baseUrl || defaultBaseUrl()).trim().replace(/\/+$/, "");
   state.token = (token || "").trim();
   const rawPid = (projectId || "").trim();
   state.projectId = validUuidOrEmpty(rawPid);
